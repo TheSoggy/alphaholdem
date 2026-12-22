@@ -1,37 +1,34 @@
 # AlphaHoldem — Heads-Up No-Limit Texas Hold'em
 
 Responsive phone + desktop web app & installable PWA for **Heads-Up No-Limit Hold'em**:
-- **Play vs AI** — 3 opponent profiles (`Club Reg`, `AlphaShark GTO`, `HyperLAG`) running in a Web Worker, Cash (auto-top-up) & Sit & Go (escalating blinds) modes.
-- **Online H2H Rooms** — Server-authoritative WebSocket rooms (Cloudflare Durable Objects + local Node dev server) with private hole-card redaction, shareable invite links (`?room=CODE`), chat, and rematch.
-- **GTO Live Coach & Hand Review** — Real-time hand-vs-range Monte Carlo equity, pot odds, MDF, SPR, EV breakdown per candidate sizing, and street-by-street Hand History grading.
-- **Spot Trainer** — Infinite procedural HUNL drills across Preflop, Flop, Turn, and River with streak, accuracy, and EV-loss tracking.
-- **Preflop Range Charts** — Interactive 13×13 mixed-strategy matrix across 5 HU spots and 3 stack depths (`100bb`, `50bb`, `25bb`).
+- **Deep-CFR Neural AI (`100bb` + `25bb` specialists)** — C++20 external-sampling Deep-CFR + PyTorch MPS trainer exporting compact Int8-quantized weights (`public/models/holdem_100bb.bin`, `public/models/holdem_25bb.bin`, ~608 KB each) running inside a Web Worker.
+- **Live Bayesian Exploiter + Leak Report** — Tracks your tendencies across sessions (`VPIP`, `PFR`, `Fold to Open/3B/CBet/Turn/River`, `River Aggression`) with GTO shrinkage, tilts the neural policy via KL-regularized best-response to punish leaks, and shows you a concrete Leak Report with fixes.
+- **5 AI Opponents** — `AlphaGTO` (pure neural), `Adaptive Shark` (exploits your live leaks), plus fixed biased practice opponents (`Tight Nit`, `Calling Station`, `Hyper Maniac`).
+- **Freeform Spot Solver / Hand Lab** — Pick any Hero cards, board texture, position, pot, stack, facing bet, and villain profile for instant Neural GTO vs Exploitative EV & frequency breakdowns.
+- **Online H2H Rooms** — Cloudflare Durable Objects + local Node WebSocket rooms with server-redacted hole cards, `?room=CODE` invite links, optional Shot Clock (`Off / 30s / 60s`), `Show Hand` after fold, `Rabbit Hunt`, chat, and rematch.
+- **Live Coach, Hand Review, Spot Trainer & 13×13 Preflop Charts** — Full study suite with `Pure GTO` vs `Exploit` toggle, street-by-street EV grading, and TV-style All-In equity runouts.
 
-## Quick Start (Desktop & Phone on Local Wi-Fi)
+## Quick Start (Desktop & Phone on Wi-Fi)
 
 ```bash
 pnpm install
-# Run frontend + local H2H WebSocket server together:
 pnpm dev:all
 ```
 
-Open the Network URL printed by Vite (e.g. `http://192.168.x.x:5174`) on your phone to play or test two-device H2H over Wi-Fi.
+## Deep-CFR Training on Apple Silicon (M4 Pro MPS)
 
-## Tests & Production Build
+```bash
+# Resume & deepen 100bb deep-stack Cash specialist:
+pnpm train:100bb
+
+# Resume & deepen 25bb shallow/SNG specialist:
+pnpm train:25bb
+```
+
+## Tests & Deployment
 
 ```bash
 pnpm test
 pnpm build
-```
-
-## Deploy to Cloudflare (Web App + Real-Time Online H2H)
-
-```bash
-# Single command deploys both static PWA assets and Durable Object WebSocket rooms:
 pnpm deploy
-```
-
-To deploy static frontend only (AI + Trainer + Ranges + Review) to Cloudflare Pages:
-```bash
-pnpm deploy:pages
 ```
