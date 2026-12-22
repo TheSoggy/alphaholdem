@@ -1,0 +1,18 @@
+{
+  "name": "AlphaHoldem — Heads-Up Texas Hold'em",
+  "short_name": "AlphaHoldem",
+  "description": "Heads-Up No-Limit Texas Hold'em vs AI, Online H2H rooms, Live Coach, Hand Review, Spot Trainer & Preflop Charts.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#13161c",
+  "theme_color": "#13161c",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

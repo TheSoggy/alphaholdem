@@ -1,0 +1,197 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: #13161c;
+    color: #f4f4f6;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  input,
+  textarea {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+}
+
+.felt-oval {
+  background: radial-gradient(ellipse at 50% 42%, #1d4a3a 0%, #14362b 58%, #0e241d 100%);
+  box-shadow:
+    inset 0 0 0 2px rgba(245, 196, 48, 0.14),
+    inset 0 12px 40px rgba(0, 0, 0, 0.45),
+    0 20px 44px rgba(0, 0, 0, 0.5);
+}
+
+.card-shadow {
+  box-shadow:
+    0 3px 8px rgba(0, 0, 0, 0.45),
+    0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.card-shadow-win {
+  box-shadow:
+    0 0 0 2.5px #f5c430,
+    0 6px 18px rgba(245, 196, 48, 0.32);
+}
+
+@keyframes dealIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-deal-in {
+  animation: dealIn 160ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+}
+
+@keyframes sheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-sheet-up {
+  animation: sheetUp 190ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+}
+
+/* Custom sleek range slider for mobile & desktop bet sizing */
+input[type="range"].bet-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].bet-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+input[type="range"].bet-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  background: #f5c430;
+  border: 2px solid #13161c;
+  margin-top: -8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+input[type="range"].bet-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+input[type="range"].bet-slider::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  background: #f5c430;
+  border: 2px solid #13161c;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+/* Responsive card sizes */
+.card-hero {
+  width: 66px;
+  height: 92px;
+  border-radius: 10px;
+}
+
+.card-board {
+  width: 56px;
+  height: 78px;
+  border-radius: 9px;
+}
+
+.card-villain {
+  width: 48px;
+  height: 66px;
+  border-radius: 8px;
+}
+
+.card-sm {
+  width: 38px;
+  height: 52px;
+  border-radius: 7px;
+}
+
+.card-xs {
+  width: 30px;
+  height: 41px;
+  border-radius: 5px;
+}
+
+@media (max-width: 389px) {
+  .card-hero {
+    width: 58px;
+    height: 82px;
+    border-radius: 9px;
+  }
+  .card-board {
+    width: 50px;
+    height: 70px;
+    border-radius: 8px;
+  }
+  .card-villain {
+    width: 42px;
+    height: 58px;
+  }
+}
+
+@media (min-width: 640px) {
+  .card-hero {
+    width: 78px;
+    height: 108px;
+    border-radius: 11px;
+  }
+  .card-board {
+    width: 68px;
+    height: 94px;
+    border-radius: 10px;
+  }
+  .card-villain {
+    width: 58px;
+    height: 80px;
+    border-radius: 9px;
+  }
+  .card-sm {
+    width: 44px;
+    height: 60px;
+  }
+}
+
+/* Safe area padding for iOS notch/home bar */
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+.safe-top {
+  padding-top: max(0.35rem, env(safe-area-inset-top));
+}
