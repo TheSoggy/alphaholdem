@@ -10,6 +10,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
     "test": "vitest run",
+    "train:100bb": "cd training/python && uv run python train.py --depth 100 --resume --iters 12 --traversals 8000 --branch 2 --epochs 3 --arena-pairs 500",
+    "train:25bb": "cd training/python && uv run python train.py --depth 25 --resume --iters 12 --traversals 8000 --branch 2 --epochs 3 --arena-pairs 500",
     "deploy": "pnpm build && npx -y wrangler@4 deploy",
     "deploy:pages": "pnpm build && npx -y wrangler@4 pages deploy dist --project-name alphaholdem --branch main --commit-dirty=true"
   },

@@ -1,7 +1,9 @@
 import { chooseBotAction } from '../engine/ai';
 import { analyzeSpot, auditPlayerAction } from '../engine/coach';
-import type { CoachAnalysis } from '../engine/coach';
+import type { CoachAnalysis, CoachMode } from '../engine/coach';
+import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
+import { ensureModelsLoaded } from '../engine/nn';
 import { generateTrainingSpot } from '../engine/spots';
 import type { SpotCategory, TrainingSpot } from '../engine/spots';
 import type {
@@ -42,7 +44,6 @@ class EngineClient {
         else entry.reject(new Error(res.error));
       };
       w.onerror = () => {
-        // Fallback cleanly to main thread if worker fails
         this.worker = null;
       };
       this.worker = w;
@@ -56,7 +57,7 @@ class EngineClient {
     const w = this.ensureWorker();
     const id = this.nextId++;
     if (!w) {
-      return Promise.resolve(this.runOnMainThread({ ...req, id } as WorkerRequest));
+      return this.runOnMainThread({ ...req, id } as WorkerRequest);
     }
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -64,13 +65,21 @@ class EngineClient {
     });
   }
 
-  private runOnMainThread(req: WorkerRequest): WorkerResponse {
+  private async runOnMainThread(req: WorkerRequest): Promise<WorkerResponse> {
+    if (req.type === 'init_models') {
+      const loaded = await ensureModelsLoaded(req.baseUrl);
+      return { id: req.id, ok: true, type: 'init_models', loaded };
+    }
     if (req.type === 'bot_action') {
       return {
         id: req.id,
         ok: true,
         type: 'bot_action',
-        action: chooseBotAction(req.state, req.difficulty),
+        action: chooseBotAction(req.state, {
+          difficulty: req.difficulty,
+          heroProfile: req.heroProfile,
+          exploitStrength: req.exploitStrength,
+        }),
       };
     }
     if (req.type === 'analyze_spot') {
@@ -78,7 +87,11 @@ class EngineClient {
         id: req.id,
         ok: true,
         type: 'analyze_spot',
-        analysis: analyzeSpot(req.state, req.heroSeat, { iterations: req.iterations }),
+        analysis: analyzeSpot(req.state, req.heroSeat, {
+          iterations: req.iterations,
+          mode: req.mode,
+          villainProfile: req.villainProfile,
+        }),
       };
     }
     if (req.type === 'generate_spot') {
@@ -97,7 +110,7 @@ class EngineClient {
       const rec = decisions[i];
       if (rec.seat !== req.savedHand.heroSeat) continue;
       const preState = replayHandToAction(req.savedHand, i);
-      const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 260 });
+      const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 240 });
       if (!analysis) continue;
       const audit = auditPlayerAction(analysis, {
         type: rec.type as PlayerAction['type'],
@@ -108,8 +121,29 @@ class EngineClient {
     return { id: req.id, ok: true, type: 'audit_hand', items };
   }
 
-  async getBotAction(state: HandState, difficulty: BotDifficulty): Promise<PlayerAction> {
-    const res = await this.call({ type: 'bot_action', state, difficulty });
+  async initModels(): Promise<('100bb' | '25bb')[]> {
+    const baseUrl =
+      typeof window !== 'undefined'
+        ? new URL('./models', window.location.href).toString()
+        : './models';
+    const res = await this.call({ type: 'init_models', baseUrl });
+    if (res.ok && res.type === 'init_models') return res.loaded;
+    return [];
+  }
+
+  async getBotAction(
+    state: HandState,
+    difficulty: BotDifficulty,
+    heroProfile?: OpponentProfile,
+    exploitStrength?: number,
+  ): Promise<PlayerAction> {
+    const res = await this.call({
+      type: 'bot_action',
+      state,
+      difficulty,
+      heroProfile,
+      exploitStrength,
+    });
     if (res.ok && res.type === 'bot_action') return res.action;
     throw new Error('Unexpected worker response');
   }
@@ -117,9 +151,20 @@ class EngineClient {
   async analyzeSpot(
     state: HandState,
     heroSeat: SeatIndex,
-    iterations = 550,
+    options: {
+      iterations?: number;
+      mode?: CoachMode;
+      villainProfile?: OpponentProfile;
+    } = {},
   ): Promise<CoachAnalysis | null> {
-    const res = await this.call({ type: 'analyze_spot', state, heroSeat, iterations });
+    const res = await this.call({
+      type: 'analyze_spot',
+      state,
+      heroSeat,
+      iterations: options.iterations ?? 480,
+      mode: options.mode ?? 'gto',
+      villainProfile: options.villainProfile,
+    });
     if (res.ok && res.type === 'analyze_spot') return res.analysis;
     return null;
   }

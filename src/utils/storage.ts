@@ -1,3 +1,5 @@
+import { createEmptyOpponentProfile } from '../engine/exploiter';
+import type { OpponentProfile } from '../engine/exploiter';
 import type {
   BotDifficulty,
   GameFormat,
@@ -13,7 +15,9 @@ export interface AppSettings {
   displayBB: boolean;
   soundEnabled: boolean;
   showLiveCoachHint: boolean;
+  allInRunoutDrama: boolean;
   difficulty: BotDifficulty;
+  exploitStrength: number; // 0.6 (Subtle) | 1.0 (Balanced) | 1.45 (Ruthless)
   format: GameFormat;
   startingBB: 25 | 50 | 100 | 200;
   autoTopUp: boolean;
@@ -25,22 +29,29 @@ export const DEFAULT_SETTINGS: AppSettings = {
   displayBB: true,
   soundEnabled: true,
   showLiveCoachHint: false,
-  difficulty: 'shark',
+  allInRunoutDrama: true,
+  difficulty: 'adaptive',
+  exploitStrength: 1.0,
   format: 'cash',
   startingBB: 100,
   autoTopUp: true,
   playerName: 'Hero',
 };
 
-const SETTINGS_KEY = 'alphaholdem_settings_v1';
+const SETTINGS_KEY = 'alphaholdem_settings_v2';
 const HANDS_KEY = 'alphaholdem_hands_v1';
 const STATS_KEY = 'alphaholdem_stats_v1';
+const PROFILE_KEY = 'alphaholdem_profile_v1';
+
+const VALID_DIFFS = new Set<string>(['gto', 'adaptive', 'nit', 'station', 'maniac']);
 
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    if (!VALID_DIFFS.has(parsed.difficulty)) parsed.difficulty = 'adaptive';
+    return parsed;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -51,6 +62,24 @@ export function saveSettings(settings: AppSettings): void {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch {
     // ignore quota
+  }
+}
+
+export function loadOpponentProfile(): OpponentProfile {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEY);
+    if (!raw) return createEmptyOpponentProfile();
+    return { ...createEmptyOpponentProfile(), ...JSON.parse(raw) };
+  } catch {
+    return createEmptyOpponentProfile();
+  }
+}
+
+export function saveOpponentProfile(profile: OpponentProfile): void {
+  try {
+    localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore
   }
 }
 
@@ -113,7 +142,6 @@ export function updateStatsWithHand(
       (a.type === 'raise' || a.type === 'bet' || a.type === 'all_in'),
   );
 
-  // 3-bet opportunity: opponent made the first raise preflop
   let raisesBeforeHero = 0;
   let threeBetOpp = false;
   let threeBet = false;
@@ -127,7 +155,6 @@ export function updateStatsWithHand(
     if (isRaise) raisesBeforeHero++;
   }
 
-  // C-Bet opportunity: hero was last preflop aggressor and saw flop with chance to bet first
   let lastPreflopAgg: SeatIndex | null = null;
   for (const a of preDecisions) {
     if (a.type === 'raise' || a.type === 'bet' || a.type === 'all_in') {
@@ -147,10 +174,7 @@ export function updateStatsWithHand(
     );
     if (firstHeroFlop && !facedBetBefore) {
       cbetOpp = true;
-      if (
-        firstHeroFlop.type === 'bet' ||
-        firstHeroFlop.type === 'all_in'
-      ) {
+      if (firstHeroFlop.type === 'bet' || firstHeroFlop.type === 'all_in') {
         cbet = true;
       }
     }

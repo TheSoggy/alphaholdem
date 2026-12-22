@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Brain,
   ChevronRight,
+  Clock,
   History,
   Minus,
   Plus,
@@ -9,8 +10,9 @@ import {
   Sparkles,
   Trophy,
 } from 'lucide-react';
+import type { Card } from '../engine/cards';
 import type { CoachAnalysis } from '../engine/coach';
-import { analyzeHandContext } from '../engine/equity';
+import { analyzeHandContext, computeHandVsHandEquity } from '../engine/equity';
 import { getLegalActions, otherSeat, roundChips } from '../engine/game';
 import type { HandState, PlayerAction, SeatIndex } from '../engine/types';
 import { PlayingCard } from './PlayingCard';
@@ -20,12 +22,16 @@ interface PokerTableProps {
   heroSeat: SeatIndex;
   fourColor: boolean;
   displayBB: boolean;
+  allInRunoutDrama?: boolean;
   opponentSubtitle?: string;
   isOpponentThinking?: boolean;
   canReviewHand?: boolean;
   showCoachButton?: boolean;
   liveCoachHint?: CoachAnalysis | null;
   matchWinner?: SeatIndex | null;
+  turnDeadlineMs?: number | null;
+  rabbitCards?: Card[] | null;
+  extraPostHandActions?: React.ReactNode;
   onAction: (action: PlayerAction) => void;
   onNextHand: () => void;
   onRematch?: () => void;
@@ -46,12 +52,16 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   heroSeat,
   fourColor,
   displayBB,
+  allInRunoutDrama = true,
   opponentSubtitle,
   isOpponentThinking = false,
   canReviewHand = false,
   showCoachButton = true,
   liveCoachHint,
   matchWinner = null,
+  turnDeadlineMs = null,
+  rabbitCards = null,
+  extraPostHandActions,
   onAction,
   onNextHand,
   onRematch,
@@ -65,12 +75,87 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   const legal = useMemo(() => getLegalActions(hand, heroSeat), [hand, heroSeat]);
   const bb = hand.bigBlind;
 
-  // Bet/raise target total (streetTotal)
+  // TV-Style All-In Street-by-Street Equity Runout state
+  const [revealCount, setRevealCount] = useState<number>(hand.board.length);
+  const animatedHandRef = useRef<string>('');
+
+  useEffect(() => {
+    if (!hand.result || hand.result.reason !== 'showdown' || !allInRunoutDrama) {
+      setRevealCount(hand.board.length);
+      return;
+    }
+
+    const handKey = `${hand.handNumber}_${hand.actions.length}`;
+    if (animatedHandRef.current === handKey) return;
+
+    // Determine what street the final betting action occurred on
+    const lastDec = [...hand.actions]
+      .reverse()
+      .find((a) => a.type !== 'post_sb' && a.type !== 'post_bb');
+    const lastStreet = lastDec?.street ?? 'river';
+    const startBoardLen =
+      lastStreet === 'preflop' ? 0 : lastStreet === 'flop' ? 3 : lastStreet === 'turn' ? 4 : 5;
+
+    if (startBoardLen >= 5 || !hero.holeCards || !villain.holeCards) {
+      setRevealCount(hand.board.length);
+      return;
+    }
+
+    animatedHandRef.current = handKey;
+    const steps: number[] = [];
+    if (startBoardLen === 0) steps.push(0, 3, 4, 5);
+    else if (startBoardLen === 3) steps.push(3, 4, 5);
+    else if (startBoardLen === 4) steps.push(4, 5);
+
+    setRevealCount(steps[0]);
+    const timers: number[] = [];
+    for (let i = 1; i < steps.length; i++) {
+      timers.push(
+        window.setTimeout(() => {
+          setRevealCount(steps[i]);
+        }, i * 850),
+      );
+    }
+    return () => timers.forEach((t) => clearTimeout(t));
+  }, [hand, allInRunoutDrama, hero.holeCards, villain.holeCards]);
+
+  const isRunningOut = Boolean(hand.result?.reason === 'showdown' && revealCount < 5);
+  const visibleBoard = isRunningOut ? hand.board.slice(0, revealCount) : hand.board;
+
+  // Live TV-style Win% equity badges during All-In runout
+  const runoutEquity = useMemo(() => {
+    if (
+      hand.result?.reason !== 'showdown' ||
+      !hero.holeCards ||
+      !villain.holeCards ||
+      (!isRunningOut && revealCount === 5 && animatedHandRef.current !== `${hand.handNumber}_${hand.actions.length}`)
+    ) {
+      return null;
+    }
+    const [hEq, vEq] = computeHandVsHandEquity(hero.holeCards, villain.holeCards, visibleBoard, 600);
+    return { heroPct: Math.round(hEq * 100), villainPct: Math.round(vEq * 100) };
+  }, [hand, hero.holeCards, villain.holeCards, visibleBoard, isRunningOut, revealCount]);
+
+  // Shot clock ticking countdown (Online H2H)
+  const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
+  useEffect(() => {
+    if (!turnDeadlineMs || hand.result) {
+      setSecondsLeft(null);
+      return;
+    }
+    const update = () => {
+      setSecondsLeft(Math.max(0, Math.ceil((turnDeadlineMs - Date.now()) / 1000)));
+    };
+    update();
+    const id = window.setInterval(update, 400);
+    return () => clearInterval(id);
+  }, [turnDeadlineMs, hand.result]);
+
+  // Bet/raise target total
   const [betTarget, setBetTarget] = useState<number>(legal.minRaiseTo);
 
   useEffect(() => {
     if (legal.canBet || legal.canRaise) {
-      // Sensible default sizing: 2.5x open preflop, 50% pot postflop
       let defaultTarget = legal.minRaiseTo;
       if (hand.street === 'preflop' && hand.currentBet === bb) {
         defaultTarget = roundChips(bb * 2.5);
@@ -85,7 +170,6 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     }
   }, [hand.street, hand.pot, hand.currentBet, legal.minRaiseTo, legal.maxRaiseTo, legal.canBet, legal.canRaise, bb]);
 
-  // Quick sizing presets
   const presets = useMemo(() => {
     if (!legal.canBet && !legal.canRaise) return [];
     const list: { label: string; amount: number }[] = [];
@@ -107,24 +191,22 @@ export const PokerTable: React.FC<PokerTableProps> = ({
         pushUnique('3.5x', hand.currentBet * 3.5);
       }
       pushUnique('All-In', legal.maxRaiseTo);
+    } else if (legal.canBet) {
+      pushUnique('33%', hand.pot * 0.33);
+      pushUnique('50%', hand.pot * 0.5);
+      pushUnique('75%', hand.pot * 0.75);
+      pushUnique('Pot', hand.pot);
+      pushUnique('All-In', legal.maxRaiseTo);
     } else {
-      if (legal.canBet) {
-        pushUnique('33%', hand.pot * 0.33);
-        pushUnique('50%', hand.pot * 0.5);
-        pushUnique('75%', hand.pot * 0.75);
-        pushUnique('Pot', hand.pot);
-        pushUnique('All-In', legal.maxRaiseTo);
-      } else {
-        pushUnique('Min', legal.minRaiseTo);
-        pushUnique('2.5x', hand.currentBet * 2.5);
-        pushUnique('Pot', hand.pot + hand.currentBet * 2);
-        pushUnique('All-In', legal.maxRaiseTo);
-      }
+      pushUnique('Min', legal.minRaiseTo);
+      pushUnique('2.5x', hand.currentBet * 2.5);
+      pushUnique('Pot', hand.pot + hand.currentBet * 2);
+      pushUnique('All-In', legal.maxRaiseTo);
     }
     return list;
   }, [hand.street, hand.pot, hand.currentBet, legal, bb]);
 
-  // Desktop keyboard shortcuts (F, C, R, A, Space/Enter)
+  // Desktop keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -138,6 +220,11 @@ export const PokerTable: React.FC<PokerTableProps> = ({
       }
       const key = e.key.toLowerCase();
       if (hand.result) {
+        if (isRunningOut && (key === ' ' || key === 'enter')) {
+          e.preventDefault();
+          setRevealCount(5);
+          return;
+        }
         if ((key === ' ' || key === 'enter') && matchWinner === null) {
           e.preventDefault();
           onNextHand();
@@ -169,19 +256,21 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hand.result, isHeroTurn, legal, betTarget, matchWinner, onAction, onNextHand]);
+  }, [hand.result, isRunningOut, isHeroTurn, legal, betTarget, matchWinner, onAction, onNextHand]);
 
   const heroHandCtx = useMemo(() => {
     if (!hero.holeCards) return null;
-    return analyzeHandContext(hero.holeCards, hand.board);
-  }, [hero.holeCards, hand.board]);
+    return analyzeHandContext(hero.holeCards, visibleBoard);
+  }, [hero.holeCards, visibleBoard]);
 
   const winningCardSet = useMemo(
     () => new Set(hand.result?.winningCards ?? []),
     [hand.result],
   );
+  const showFinalShowdown = Boolean(hand.result && !isRunningOut);
   const isShowdown = hand.result?.reason === 'showdown';
-  const revealVillainCards = isShowdown && villain.holeCards !== null;
+  const revealVillainCards =
+    (isShowdown || (hand.result && villain.holeCards !== null)) && villain.holeCards !== null;
 
   const potOddsPct =
     legal.callAmount > 0
@@ -202,11 +291,11 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col justify-between max-w-4xl w-full mx-auto px-2 sm:px-4 pt-1.5 pb-1">
+    <div className="flex-1 min-h-0 flex flex-col justify-between max-w-4xl w-full mx-auto px-2 sm:px-4 pt-1 pb-1">
       {/* Main Felt Arena */}
-      <div className="flex-1 min-h-0 flex flex-col justify-between py-1 sm:py-2 relative">
+      <div className="flex-1 min-h-0 flex flex-col justify-between py-0.5 sm:py-2 relative">
         {/* Opponent Seat (Top) */}
-        <div className="flex flex-col items-center gap-1.5 z-10">
+        <div className="flex flex-col items-center gap-1 z-10">
           <div
             className={`flex items-center gap-2.5 px-3 py-1.5 rounded-2xl border transition-colors ${
               !hand.result && hand.toAct === villainSeat
@@ -232,8 +321,21 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="text-xs font-bold text-[#f5c430] tabular-nums">
-                  {formatAmount(villain.stack, bb, displayBB)}
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-bold text-[#f5c430] tabular-nums">
+                    {formatAmount(villain.stack, bb, displayBB)}
+                  </span>
+                  {runoutEquity && (
+                    <span
+                      className={`text-[10px] font-black px-1.5 py-0.2 rounded-full tabular-nums ${
+                        runoutEquity.villainPct >= 50
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {runoutEquity.villainPct}%
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -246,15 +348,15 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     card={villain.holeCards[0]}
                     size="villain"
                     fourColor={fourColor}
-                    highlight={winningCardSet.has(villain.holeCards[0]) && !heroWon}
-                    dimmed={isShowdown && !winningCardSet.has(villain.holeCards[0])}
+                    highlight={showFinalShowdown && isShowdown && winningCardSet.has(villain.holeCards[0]) && !heroWon}
+                    dimmed={showFinalShowdown && isShowdown && !winningCardSet.has(villain.holeCards[0])}
                   />
                   <PlayingCard
                     card={villain.holeCards[1]}
                     size="villain"
                     fourColor={fourColor}
-                    highlight={winningCardSet.has(villain.holeCards[1]) && !heroWon}
-                    dimmed={isShowdown && !winningCardSet.has(villain.holeCards[1])}
+                    highlight={showFinalShowdown && isShowdown && winningCardSet.has(villain.holeCards[1]) && !heroWon}
+                    dimmed={showFinalShowdown && isShowdown && !winningCardSet.has(villain.holeCards[1])}
                   />
                 </>
               ) : (
@@ -284,7 +386,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     Bet {formatAmount(villain.streetBet, bb, displayBB)}
                   </span>
                 )}
-                {isShowdown && hand.result?.evaluations[villainSeat] && (
+                {showFinalShowdown && isShowdown && hand.result?.evaluations[villainSeat] && (
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-black/40 text-slate-200 border border-white/10">
                     {hand.result.evaluations[villainSeat]!.label}
                   </span>
@@ -295,17 +397,17 @@ export const PokerTable: React.FC<PokerTableProps> = ({
         </div>
 
         {/* Center Felt Table */}
-        <div className="felt-oval relative mx-auto w-full max-w-2xl rounded-[44px] sm:rounded-[84px] border border-white/12 px-3 sm:px-8 py-4 sm:py-6 my-1 flex flex-col items-center justify-center gap-2.5 sm:gap-3.5">
-          {/* Top info pill: Hand #, Blinds, Street, SPR */}
+        <div className="felt-oval relative mx-auto w-full max-w-2xl rounded-[40px] sm:rounded-[84px] border border-white/12 px-3 sm:px-8 py-3 sm:py-5 my-0.5 flex flex-col items-center justify-center gap-2 sm:gap-3">
+          {/* Top info pill */}
           <div className="flex items-center flex-wrap justify-center gap-1.5 text-[10px] sm:text-xs font-semibold text-emerald-100/75">
             <span className="px-2 py-0.5 rounded-full bg-black/30">
-              Hand #{hand.handNumber}
+              #{hand.handNumber}
             </span>
             <span className="px-2 py-0.5 rounded-full bg-black/30 tabular-nums">
               {hand.smallBlind}/{hand.bigBlind}
             </span>
             <span className="px-2 py-0.5 rounded-full bg-black/30 uppercase tracking-wider text-emerald-200">
-              {hand.street}
+              {isRunningOut ? 'ALL-IN RUNOUT' : hand.street}
             </span>
             {!hand.result && (
               <span className="px-2 py-0.5 rounded-full bg-black/30 tabular-nums">
@@ -315,6 +417,18 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             {potOddsPct > 0 && isHeroTurn && (
               <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-400/30 tabular-nums">
                 Odds {potOddsPct}%
+              </span>
+            )}
+            {secondsLeft !== null && !hand.result && (
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-black tabular-nums ${
+                  secondsLeft <= 8
+                    ? 'bg-rose-500/30 text-rose-200 border border-rose-400/50 animate-pulse'
+                    : 'bg-black/40 text-amber-200'
+                }`}
+              >
+                <Clock className="w-3 h-3" />
+                {secondsLeft}s
               </span>
             )}
           </div>
@@ -329,27 +443,49 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             </span>
           </div>
 
-          {/* 5 Community Board Cards */}
-          <div className="flex items-center justify-center gap-1.5 sm:gap-2.5">
+          {/* 5 Community Board Cards (plus optional Rabbit Hunt preview cards) */}
+          <div
+            onClick={() => isRunningOut && setRevealCount(5)}
+            className={`flex items-center justify-center gap-1.5 sm:gap-2.5 ${
+              isRunningOut ? 'cursor-pointer' : ''
+            }`}
+            title={isRunningOut ? 'Tap to reveal remaining cards' : undefined}
+          >
             {[0, 1, 2, 3, 4].map((idx) => {
-              const card = hand.board[idx];
-              if (card === undefined) {
-                return <PlayingCard key={`empty-${idx}`} emptySlot size="board" />;
+              const card = visibleBoard[idx];
+              if (card !== undefined) {
+                return (
+                  <PlayingCard
+                    key={`b-${card}`}
+                    card={card}
+                    size="board"
+                    fourColor={fourColor}
+                    highlight={showFinalShowdown && isShowdown && winningCardSet.has(card)}
+                    dimmed={showFinalShowdown && isShowdown && !winningCardSet.has(card)}
+                  />
+                );
               }
-              return (
-                <PlayingCard
-                  key={`b-${card}`}
-                  card={card}
-                  size="board"
-                  fourColor={fourColor}
-                  highlight={isShowdown && winningCardSet.has(card)}
-                  dimmed={isShowdown && !winningCardSet.has(card)}
-                />
-              );
+              // Show rabbit hunted cards faintly in remaining slots
+              const rabbitIdx = idx - visibleBoard.length;
+              if (rabbitCards && rabbitIdx >= 0 && rabbitIdx < rabbitCards.length) {
+                return (
+                  <div key={`rab-${idx}`} className="relative opacity-65">
+                    <PlayingCard
+                      card={rabbitCards[rabbitIdx]}
+                      size="board"
+                      fourColor={fourColor}
+                    />
+                    <span className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 px-1 rounded bg-black/80 text-[8px] font-bold uppercase text-amber-300">
+                      Rabbit
+                    </span>
+                  </div>
+                );
+              }
+              return <PlayingCard key={`empty-${idx}`} emptySlot size="board" />;
             })}
           </div>
 
-          {/* Live Coach Inline Hint Pill (optional) */}
+          {/* Live Coach Inline Hint Pill */}
           {liveCoachHint && isHeroTurn && (
             <button
               type="button"
@@ -367,7 +503,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
           )}
 
           {/* Showdown / Result Overlay Strip */}
-          {hand.result && (
+          {showFinalShowdown && hand.result && (
             <div className="w-full max-w-md mt-0.5 rounded-2xl bg-[#13161c]/92 border border-white/15 px-3 py-2 flex items-center justify-between gap-2 animate-sheet-up">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
@@ -402,8 +538,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
         </div>
 
         {/* Hero Seat (Bottom) */}
-        <div className="flex flex-col items-center gap-1.5 z-10">
-          {/* Hero current street bet / hand strength pill */}
+        <div className="flex flex-col items-center gap-1 z-10">
           <div className="h-5 flex items-center gap-2">
             {hero.streetBet > 0 && !hand.result && (
               <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#f5c430]/20 text-[#f5c430] border border-[#f5c430]/35 tabular-nums">
@@ -413,7 +548,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             {heroHandCtx && (
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#1c2029] text-emerald-300 border border-white/10">
                 {heroHandCtx.label}
-                {heroHandCtx.drawType !== 'none' && hand.board.length < 5
+                {heroHandCtx.drawType !== 'none' && visibleBoard.length < 5
                   ? ` · ${heroHandCtx.drawType.replace(/_/g, ' ')}`
                   : ''}
               </span>
@@ -432,7 +567,6 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                 : 'bg-[#1c2029]/95 border-white/10'
             }`}
           >
-            {/* Hero Hole Cards */}
             <div className="flex items-center gap-1.5">
               {hero.holeCards ? (
                 <>
@@ -440,15 +574,15 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     card={hero.holeCards[0]}
                     size="hero"
                     fourColor={fourColor}
-                    highlight={isShowdown && heroWon && winningCardSet.has(hero.holeCards[0])}
-                    dimmed={isShowdown && !winningCardSet.has(hero.holeCards[0])}
+                    highlight={showFinalShowdown && isShowdown && heroWon && winningCardSet.has(hero.holeCards[0])}
+                    dimmed={showFinalShowdown && isShowdown && !winningCardSet.has(hero.holeCards[0])}
                   />
                   <PlayingCard
                     card={hero.holeCards[1]}
                     size="hero"
                     fourColor={fourColor}
-                    highlight={isShowdown && heroWon && winningCardSet.has(hero.holeCards[1])}
-                    dimmed={isShowdown && !winningCardSet.has(hero.holeCards[1])}
+                    highlight={showFinalShowdown && isShowdown && heroWon && winningCardSet.has(hero.holeCards[1])}
+                    dimmed={showFinalShowdown && isShowdown && !winningCardSet.has(hero.holeCards[1])}
                   />
                 </>
               ) : (
@@ -471,8 +605,21 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                   </span>
                 )}
               </div>
-              <div className="text-sm sm:text-base font-black text-[#f5c430] tabular-nums mt-0.5">
-                {formatAmount(hero.stack, bb, displayBB)}
+              <div className="flex items-center gap-1.5 mt-0.5">
+                <span className="text-sm sm:text-base font-black text-[#f5c430] tabular-nums">
+                  {formatAmount(hero.stack, bb, displayBB)}
+                </span>
+                {runoutEquity && (
+                  <span
+                    className={`text-[10px] font-black px-1.5 py-0.2 rounded-full tabular-nums ${
+                      runoutEquity.heroPct >= 50
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {runoutEquity.heroPct}%
+                  </span>
+                )}
               </div>
               <div className="text-[10px] text-slate-400 font-medium">
                 {hand.buttonSeat === heroSeat ? 'BTN · SB (IP)' : 'BB (OOP)'}
@@ -483,39 +630,51 @@ export const PokerTable: React.FC<PokerTableProps> = ({
       </div>
 
       {/* Bottom Ergonomic Action Bar */}
-      <div className="safe-bottom shrink-0 pt-1.5">
+      <div className="shrink-0 pt-1 pb-0.5">
         {hand.result ? (
           <div className="flex items-center gap-2 max-w-xl mx-auto">
-            {matchWinner !== null ? (
+            {isRunningOut ? (
               <button
                 type="button"
-                onClick={onRematch ?? onNextHand}
-                className="flex-1 py-3 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer"
+                onClick={() => setRevealCount(5)}
+                className="flex-1 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white font-bold text-xs sm:text-sm cursor-pointer"
               >
-                <Trophy className="w-4 h-4" />
-                {matchWinner === heroSeat ? 'You Won the Match! ' : 'Opponent Won — '}
-                Play Rematch
-                <RotateCcw className="w-4 h-4" />
+                Running All-In Board... (Tap to Reveal)
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={onNextHand}
-                className="flex-1 py-3 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-sm flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
-              >
-                Deal Next Hand
-                <ChevronRight className="w-4 h-4" />
-                <span className="hidden sm:inline text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/15 ml-1">
-                  Space
-                </span>
-              </button>
+              <>
+                {extraPostHandActions}
+                {matchWinner !== null ? (
+                  <button
+                    type="button"
+                    onClick={onRematch ?? onNextHand}
+                    className="flex-1 py-2.5 sm:py-3 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer"
+                  >
+                    <Trophy className="w-4 h-4" />
+                    {matchWinner === heroSeat ? 'You Won! ' : 'Opponent Won — '}
+                    Rematch
+                    <RotateCcw className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onNextHand}
+                    className="flex-1 py-2.5 sm:py-3 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+                  >
+                    Deal Next Hand
+                    <ChevronRight className="w-4 h-4" />
+                    <span className="hidden sm:inline text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/15 ml-1">
+                      Space
+                    </span>
+                  </button>
+                )}
+              </>
             )}
           </div>
         ) : (
           <div className="max-w-xl mx-auto flex flex-col gap-1.5">
-            {/* Bet Sizing Controls (shown when hero can bet/raise) */}
             {isHeroTurn && (legal.canBet || legal.canRaise) && (
-              <div className="bg-[#1c2029] border border-white/10 rounded-xl px-2.5 py-1.5 flex flex-col gap-1.5">
+              <div className="bg-[#1c2029] border border-white/10 rounded-xl px-2.5 py-1.5 flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-1 flex-wrap">
                   <div className="flex items-center gap-1 flex-wrap">
                     {presets.map((p) => {
@@ -573,38 +732,35 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               </div>
             )}
 
-            {/* Primary Action Buttons */}
             <div className="flex items-center gap-1.5 sm:gap-2">
               {showCoachButton && onOpenCoach && (
                 <button
                   type="button"
                   onClick={onOpenCoach}
                   disabled={!isHeroTurn}
-                  title="Open GTO Coach Analysis"
-                  className="px-2.5 sm:px-3 py-3 rounded-xl bg-[#1c2029] hover:bg-[#252b38] disabled:opacity-40 border border-sky-400/35 text-sky-300 font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                  title="Open Live GTO & Exploitative Coach"
+                  className="px-2.5 sm:px-3 py-2.5 sm:py-3 rounded-xl bg-[#1c2029] hover:bg-[#252b38] disabled:opacity-40 border border-sky-400/35 text-sky-300 font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer disabled:cursor-not-allowed"
                 >
                   <Brain className="w-4 h-4" />
                   <span className="hidden sm:inline">Coach</span>
                 </button>
               )}
 
-              {/* Fold */}
               <button
                 type="button"
                 disabled={!isHeroTurn || !legal.canFold}
                 onClick={() => onAction({ type: 'fold' })}
-                className="flex-1 py-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-35 border border-rose-500/40 text-rose-300 font-bold text-xs sm:text-sm flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                className="flex-1 py-2.5 sm:py-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-35 border border-rose-500/40 text-rose-300 font-bold text-xs sm:text-sm flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
               >
                 Fold
                 <span className="hidden sm:inline text-[10px] opacity-60 ml-0.5">F</span>
               </button>
 
-              {/* Check or Call */}
               <button
                 type="button"
                 disabled={!isHeroTurn || (!legal.canCheck && !legal.canCall)}
                 onClick={() => onAction({ type: legal.canCheck ? 'check' : 'call' })}
-                className="flex-[1.2] py-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-35 border border-emerald-400/45 text-emerald-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-1 tabular-nums cursor-pointer disabled:cursor-not-allowed"
+                className="flex-[1.2] py-2.5 sm:py-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-35 border border-emerald-400/45 text-emerald-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-1 tabular-nums cursor-pointer disabled:cursor-not-allowed"
               >
                 {legal.canCheck
                   ? 'Check'
@@ -614,7 +770,6 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                 <span className="hidden sm:inline text-[10px] opacity-60 ml-0.5">C</span>
               </button>
 
-              {/* Bet / Raise / All-In */}
               <button
                 type="button"
                 disabled={!isHeroTurn || (!legal.canBet && !legal.canRaise)}
@@ -629,7 +784,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     amount: betTarget,
                   })
                 }
-                className="flex-[1.4] py-3 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] disabled:opacity-35 text-[#13161c] font-black text-xs sm:text-sm flex items-center justify-center gap-1 tabular-nums shadow cursor-pointer disabled:cursor-not-allowed"
+                className="flex-[1.4] py-2.5 sm:py-3 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] disabled:opacity-35 text-[#13161c] font-black text-xs sm:text-sm flex items-center justify-center gap-1 tabular-nums shadow cursor-pointer disabled:cursor-not-allowed"
               >
                 {betTarget >= legal.maxRaiseTo && (legal.canBet || legal.canRaise)
                   ? `All-In ${formatAmount(legal.maxRaiseTo, bb, displayBB)}`

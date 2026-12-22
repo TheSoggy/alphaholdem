@@ -1,7 +1,9 @@
 import { chooseBotAction } from '../engine/ai';
 import { analyzeSpot, auditPlayerAction } from '../engine/coach';
-import type { ActionAudit, CoachAnalysis } from '../engine/coach';
+import type { ActionAudit, CoachAnalysis, CoachMode } from '../engine/coach';
+import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
+import { ensureModelsLoaded, getLoadedModelTags } from '../engine/nn';
 import { generateTrainingSpot } from '../engine/spots';
 import type { SpotCategory, TrainingSpot } from '../engine/spots';
 import type {
@@ -13,11 +15,14 @@ import type {
 } from '../engine/types';
 
 export type WorkerRequest =
+  | { id: number; type: 'init_models'; baseUrl: string }
   | {
       id: number;
       type: 'bot_action';
       state: HandState;
       difficulty: BotDifficulty;
+      heroProfile?: OpponentProfile;
+      exploitStrength?: number;
     }
   | {
       id: number;
@@ -25,6 +30,8 @@ export type WorkerRequest =
       state: HandState;
       heroSeat: SeatIndex;
       iterations?: number;
+      mode?: CoachMode;
+      villainProfile?: OpponentProfile;
     }
   | {
       id: number;
@@ -39,7 +46,7 @@ export type WorkerRequest =
     };
 
 export interface HandAuditItem {
-  actionIndex: number; // 0-based index into decision actions (excluding posts)
+  actionIndex: number;
   street: string;
   chosenType: string;
   analysis: CoachAnalysis;
@@ -47,22 +54,35 @@ export interface HandAuditItem {
 }
 
 export type WorkerResponse =
+  | { id: number; ok: true; type: 'init_models'; loaded: ('100bb' | '25bb')[] }
   | { id: number; ok: true; type: 'bot_action'; action: PlayerAction }
   | { id: number; ok: true; type: 'analyze_spot'; analysis: CoachAnalysis | null }
   | { id: number; ok: true; type: 'generate_spot'; spot: TrainingSpot }
   | { id: number; ok: true; type: 'audit_hand'; items: HandAuditItem[] }
   | { id: number; ok: false; error: string };
 
-self.onmessage = (event: MessageEvent<WorkerRequest>) => {
+self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   try {
+    if (req.type === 'init_models') {
+      const loaded = await ensureModelsLoaded(req.baseUrl);
+      const res: WorkerResponse = { id: req.id, ok: true, type: 'init_models', loaded };
+      self.postMessage(res);
+      return;
+    }
     if (req.type === 'bot_action') {
-      const action = chooseBotAction(req.state, req.difficulty);
+      const action = chooseBotAction(req.state, {
+        difficulty: req.difficulty,
+        heroProfile: req.heroProfile,
+        exploitStrength: req.exploitStrength,
+      });
       const res: WorkerResponse = { id: req.id, ok: true, type: 'bot_action', action };
       self.postMessage(res);
     } else if (req.type === 'analyze_spot') {
       const analysis = analyzeSpot(req.state, req.heroSeat, {
-        iterations: req.iterations ?? 550,
+        iterations: req.iterations ?? 480,
+        mode: req.mode ?? 'gto',
+        villainProfile: req.villainProfile,
       });
       const res: WorkerResponse = { id: req.id, ok: true, type: 'analyze_spot', analysis };
       self.postMessage(res);
@@ -79,7 +99,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         const rec = decisions[i];
         if (rec.seat !== req.savedHand.heroSeat) continue;
         const preState = replayHandToAction(req.savedHand, i);
-        const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 320 });
+        const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 280 });
         if (!analysis) continue;
         const audit = auditPlayerAction(analysis, {
           type: rec.type as PlayerAction['type'],
@@ -105,3 +125,6 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
     self.postMessage(res);
   }
 };
+
+// Keep TS happy about getLoadedModelTags export usage if needed
+void getLoadedModelTags;

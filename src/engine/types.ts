@@ -4,7 +4,7 @@ import type { HandEvaluation } from './evaluator';
 export type SeatIndex = 0 | 1;
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown';
 export type GameFormat = 'cash' | 'sng';
-export type BotDifficulty = 'reg' | 'shark' | 'lag';
+export type BotDifficulty = 'gto' | 'adaptive' | 'nit' | 'station' | 'maniac';
 
 export type ActionType = 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'all_in';
 

@@ -28,14 +28,40 @@ describe('HoldemRoomCore online H2H state machine', () => {
     const foldRes = room.handleMessage('p1', { type: 'action', action: { type: 'fold' } });
     expect(foldRes.ok).toBe(true);
     expect(room.hand!.result?.reason).toBe('fold');
-    // On fold, opponent cards stay hidden!
+    // On fold, opponent cards stay hidden until voluntary show_hand!
     const snap1AfterFold = room.getSnapshotFor('p1');
     expect(snap1AfterFold.hand!.players[1].holeCards).toBeNull();
+
+    // Winner (p2) clicks Show Hand -> reveals cards to p1!
+    const showRes = room.handleMessage('p2', { type: 'show_hand' });
+    expect(showRes.ok).toBe(true);
+    expect(room.getSnapshotFor('p1').hand!.players[1].holeCards).not.toBeNull();
+
+    // Rabbit Hunt reveals remaining 5 community cards after preflop fold
+    const rabRes = room.handleMessage('p1', { type: 'rabbit_hunt' });
+    expect(rabRes.ok).toBe(true);
+    expect(room.getSnapshotFor('p1').rabbitCards?.length).toBe(5);
 
     // Next hand rotates button
     const next = room.handleMessage('p2', { type: 'next_hand' });
     expect(next.ok).toBe(true);
     expect(room.handNumber).toBe(2);
     expect(room.buttonSeat).toBe(1);
+    expect(room.rabbitCards).toBeNull();
+  });
+
+  it('auto-folds on shot clock timeout', () => {
+    const room = new HoldemRoomCore('CLOCK1');
+    room.handleJoin('p1', {
+      type: 'join',
+      name: 'A',
+      token: 'ta',
+      options: { shotClockSec: 30, rabbitHuntEnabled: true },
+    });
+    room.handleJoin('p2', { type: 'join', name: 'B', token: 'tb' });
+    expect(room.turnDeadlineMs).not.toBeNull();
+    const expired = room.checkTurnTimeout(room.turnDeadlineMs! + 1000);
+    expect(expired).toBe(true);
+    expect(room.hand!.result?.reason).toBe('fold');
   });
 });

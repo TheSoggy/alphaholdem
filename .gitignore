@@ -3,3 +3,8 @@ dist
 .wrangler
 .DS_Store
 *.local
+training/bin
+training/checkpoints
+training/shards
+training/python/.venv
+training/python/__pycache__

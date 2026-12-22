@@ -1,5 +1,5 @@
 import type { PlayerAction, SeatIndex, TableConfig } from '../engine/types';
-import type { ClientMessage, RoomSnapshot, ServerMessage } from './protocol';
+import type { ClientMessage, RoomOptions, RoomSnapshot, ServerMessage } from './protocol';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -55,6 +55,7 @@ export class HoldemRoomClient {
     roomCode: string;
     name: string;
     config?: Partial<TableConfig>;
+    roomOptions?: Partial<RoomOptions>;
     preferredSeat?: SeatIndex;
   }): void {
     this.disconnect();
@@ -65,6 +66,7 @@ export class HoldemRoomClient {
       name: options.name,
       token: getOrCreateSessionToken(),
       config: options.config,
+      options: options.roomOptions,
       preferredSeat: options.preferredSeat,
     };
     this.openSocket();
@@ -147,6 +149,18 @@ export class HoldemRoomClient {
 
   sendChat(text: string): void {
     this.send({ type: 'chat', text });
+  }
+
+  showHand(): void {
+    this.send({ type: 'show_hand' });
+  }
+
+  rabbitHunt(): void {
+    this.send({ type: 'rabbit_hunt' });
+  }
+
+  checkTimeout(): void {
+    this.send({ type: 'timeout_check' });
   }
 
   disconnect(): void {

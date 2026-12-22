@@ -1,0 +1,9 @@
+[project]
+name = "alphaholdem-trainer"
+version = "0.1.0"
+description = "PyTorch MPS Deep-CFR trainer for AlphaHoldem 100bb & 25bb HUNL"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0.0",
+    "torch>=2.5.0",
+]

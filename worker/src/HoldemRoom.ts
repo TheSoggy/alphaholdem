@@ -23,6 +23,9 @@ export class HoldemRoom implements DurableObject {
 
   private broadcast(): void {
     if (!this.core) return;
+    if (this.core.turnDeadlineMs) {
+      this.state.storage.setAlarm(this.core.turnDeadlineMs).catch(() => {});
+    }
     for (const [peerId, ws] of this.sockets.entries()) {
       try {
         const msg: ServerMessage = {
@@ -33,6 +36,12 @@ export class HoldemRoom implements DurableObject {
       } catch {
         this.sockets.delete(peerId);
       }
+    }
+  }
+
+  async alarm(): Promise<void> {
+    if (this.core && this.core.checkTurnTimeout(Date.now())) {
+      this.broadcast();
     }
   }
 

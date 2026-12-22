@@ -71,8 +71,8 @@ export function generateTrainingSpot(
         }
       }
 
-      // Advance hand using Shark AI
-      const act = chooseBotAction(state, 'shark', rng);
+      // Advance hand using GTO Neural/AI
+      const act = chooseBotAction(state, 'gto', rng);
       state = applyAction(state, act);
       if (
         (targetStreet === 'preflop' && state.street !== 'preflop') ||

@@ -1,11 +1,14 @@
 import React from 'react';
-import { Brain, CheckCircle2, Loader2, Sparkles, X } from 'lucide-react';
-import type { CoachAnalysis } from '../engine/coach';
+import { Brain, CheckCircle2, Cpu, Loader2, Sparkles, X, Zap } from 'lucide-react';
+import type { CoachAnalysis, CoachMode } from '../engine/coach';
 import type { PlayerAction } from '../engine/types';
 
 interface CoachDrawerProps {
   analysis: CoachAnalysis | null;
   loading: boolean;
+  coachMode: CoachMode;
+  opponentLabel?: string;
+  onChangeMode: (mode: CoachMode) => void;
   onApplyAction?: (action: PlayerAction) => void;
   onClose: () => void;
 }
@@ -13,16 +16,25 @@ interface CoachDrawerProps {
 export const CoachDrawer: React.FC<CoachDrawerProps> = ({
   analysis,
   loading,
+  coachMode,
+  opponentLabel,
+  onChangeMode,
   onApplyAction,
   onClose,
 }) => {
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center sm:justify-end">
-      <div className="w-full sm:w-[400px] sm:h-full max-h-[85dvh] sm:max-h-full bg-[#181c24] border-t sm:border-t-0 sm:border-l border-white/12 rounded-t-3xl sm:rounded-none flex flex-col overflow-hidden animate-sheet-up">
+      <div className="w-full sm:w-[410px] sm:h-full max-h-[86dvh] sm:max-h-full bg-[#181c24] border-t sm:border-t-0 sm:border-l border-white/12 rounded-t-3xl sm:rounded-none flex flex-col overflow-hidden animate-sheet-up">
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
           <div className="flex items-center gap-2">
             <Brain className="w-4 h-4 text-sky-400" />
-            <h2 className="text-sm font-bold text-white">GTO Live Coach</h2>
+            <h2 className="text-sm font-bold text-white">Live Coach</h2>
+            {analysis?.engineSource === 'neural' && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-[10px] font-bold text-sky-300">
+                <Cpu className="w-2.5 h-2.5" />
+                Deep-CFR {analysis.modelTag}
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -33,11 +45,43 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
           </button>
         </div>
 
+        {/* GTO vs Exploitative Mode Switcher */}
+        <div className="px-4 pt-3">
+          <div className="flex bg-[#13161c] p-1 rounded-xl border border-white/10">
+            <button
+              type="button"
+              onClick={() => onChangeMode('gto')}
+              className={`flex-1 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                coachMode === 'gto'
+                  ? 'bg-sky-400 text-[#13161c]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Pure GTO
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeMode('exploitative')}
+              className={`flex-1 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                coachMode === 'exploitative'
+                  ? 'bg-[#f5c430] text-[#13161c]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Zap className="w-3.5 h-3.5" />
+              Exploit {opponentLabel ? `(${opponentLabel})` : ''}
+            </button>
+          </div>
+        </div>
+
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {loading ? (
             <div className="py-12 flex flex-col items-center justify-center gap-2 text-slate-400">
               <Loader2 className="w-6 h-6 animate-spin text-sky-400" />
-              <span className="text-xs font-medium">Simulating equity vs opponent range...</span>
+              <span className="text-xs font-medium">
+                Evaluating Deep-CFR policy & range equity...
+              </span>
             </div>
           ) : !analysis ? (
             <div className="py-12 text-center text-xs text-slate-400">
@@ -46,13 +90,41 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
           ) : (
             <>
               {/* Summary Callout */}
-              <div className="rounded-2xl bg-sky-500/10 border border-sky-400/30 p-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-sky-300 mb-1">
-                  <Sparkles className="w-3.5 h-3.5" />
+              <div
+                className={`rounded-2xl p-3 border ${
+                  coachMode === 'exploitative'
+                    ? 'bg-[#f5c430]/10 border-[#f5c430]/35'
+                    : 'bg-sky-500/10 border-sky-400/30'
+                }`}
+              >
+                <div
+                  className={`flex items-center gap-1.5 text-xs font-bold mb-1 ${
+                    coachMode === 'exploitative' ? 'text-[#f5c430]' : 'text-sky-300'
+                  }`}
+                >
+                  {coachMode === 'exploitative' ? (
+                    <Zap className="w-3.5 h-3.5" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
                   Recommended: {analysis.recommended.label}
                 </div>
                 <p className="text-xs text-slate-200 leading-relaxed">{analysis.summary}</p>
               </div>
+
+              {/* Exploit Notes (if Exploitative mode found active deviations) */}
+              {coachMode === 'exploitative' && analysis.exploitNotes.length > 0 && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 p-2.5 space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                    Active Exploitative Adjustments
+                  </div>
+                  {analysis.exploitNotes.map((n, i) => (
+                    <div key={i} className="text-xs text-amber-100 leading-snug">
+                      • {n}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {/* Key Metrics */}
               <div className="grid grid-cols-4 gap-1.5">
@@ -103,10 +175,15 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
               {/* Candidate Actions & EV Table */}
               <div className="space-y-2">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  Action EV & GTO Mix
+                  {coachMode === 'exploitative'
+                    ? 'Exploitative EV & Mix (vs GTO)'
+                    : 'Action EV & GTO Mix'}
                 </div>
                 {analysis.candidates.map((c) => {
                   const freqPct = Math.round(c.freq * 100);
+                  const gtoPct = c.gtoFreq !== undefined ? Math.round(c.gtoFreq * 100) : null;
+                  const delta =
+                    coachMode === 'exploitative' && gtoPct !== null ? freqPct - gtoPct : null;
                   const evSign = c.evBB > 0 ? '+' : '';
                   return (
                     <div
@@ -122,7 +199,7 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
                           {c.isBest && <CheckCircle2 className="w-3.5 h-3.5 text-[#f5c430]" />}
                           <span className="text-xs font-bold text-white">{c.label}</span>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
                           <span
                             className={`text-xs font-black tabular-nums ${
                               c.evBB >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -131,9 +208,20 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
                             {evSign}
                             {c.evBB.toFixed(2)} bb
                           </span>
-                          <span className="text-[11px] font-bold text-slate-300 tabular-nums w-9 text-right">
+                          <span className="text-[11px] font-bold text-slate-200 tabular-nums w-8 text-right">
                             {freqPct}%
                           </span>
+                          {delta !== null && Math.abs(delta) >= 2 && (
+                            <span
+                              className={`text-[10px] font-bold px-1 rounded ${
+                                delta > 0
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-rose-500/20 text-rose-300'
+                              }`}
+                            >
+                              {delta > 0 ? `+${delta}` : delta}%
+                            </span>
+                          )}
                         </div>
                       </div>
 

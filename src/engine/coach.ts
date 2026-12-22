@@ -5,23 +5,34 @@ import {
   computeEquityVsRange,
   estimateVillainRange,
 } from './equity';
+import { applyExploitativeAdjustment } from './exploiter';
+import type { OpponentProfile } from './exploiter';
+import { computeAbstractActions, encodeFeatures, NUM_ACTIONS } from './features';
 import { formatPotChips, getLegalActions, otherSeat, roundChips } from './game';
+import { evalModel, getLoadedModel } from './nn';
 import { closestStackDepth, getPreflopStrategy } from './ranges';
 import type { PreflopSpotId } from './ranges';
 import type { ActionType, HandState, PlayerAction, SeatIndex } from './types';
+
+export type CoachMode = 'gto' | 'exploitative';
 
 export interface CoachCandidate {
   id: string;
   label: string;
   action: PlayerAction;
   evBB: number;
-  freq: number; // 0..1 recommended GTO frequency
+  freq: number; // 0..1 recommended frequency
+  gtoFreq?: number;
+  gtoEvBB?: number;
   isBest: boolean;
 }
 
 export interface CoachAnalysis {
   street: HandState['street'];
   heroSeat: SeatIndex;
+  mode: CoachMode;
+  engineSource: 'neural' | 'mc';
+  modelTag: '100bb' | '25bb' | null;
   handClass: string;
   handLabel: string;
   equityPct: number;
@@ -30,6 +41,7 @@ export interface CoachAnalysis {
   spr: number;
   boardTags: string[];
   drawLabel: string | null;
+  exploitNotes: string[];
   candidates: CoachCandidate[];
   recommended: CoachCandidate;
   summary: string;
@@ -80,10 +92,16 @@ function drawLabelOf(draw: string): string | null {
   }
 }
 
+export interface AnalyzeSpotOptions {
+  iterations?: number;
+  mode?: CoachMode;
+  villainProfile?: OpponentProfile;
+}
+
 export function analyzeSpot(
   state: HandState,
   heroSeat: SeatIndex,
-  options: { iterations?: number } = {},
+  options: AnalyzeSpotOptions = {},
 ): CoachAnalysis | null {
   if (state.result || state.toAct !== heroSeat) return null;
   const hero = state.players[heroSeat];
@@ -91,6 +109,7 @@ export function analyzeSpot(
   const opp = state.players[oppSeat];
   if (!hero.holeCards) return null;
 
+  const mode: CoachMode = options.mode ?? 'gto';
   const legal = getLegalActions(state, heroSeat);
   const bb = state.bigBlind;
   const potBB = state.pot / bb;
@@ -98,6 +117,7 @@ export function analyzeSpot(
   const potOdds = toCallBB > 0 ? toCallBB / (potBB + toCallBB) : 0;
   const mdf = toCallBB > 0 ? potBB / (potBB + toCallBB) : 1;
   const effStackBB = Math.min(hero.stack, opp.stack) / bb;
+  const startEffBB = Math.min(state.startingStacks[0], state.startingStacks[1]) / bb;
   const spr = effStackBB / Math.max(0.5, potBB);
 
   const hc = handClassOf(hero.holeCards[0], hero.holeCards[1]);
@@ -108,129 +128,128 @@ export function analyzeSpot(
     hero.holeCards,
     state.board,
     villainRange,
-    options.iterations ?? 550,
+    options.iterations ?? 480,
   );
   const eq = eqRes.equity;
-  const isIP = heroSeat === state.buttonSeat;
 
-  const candidates: CoachCandidate[] = [];
+  const specs = computeAbstractActions(state, heroSeat);
+  const legalMask = specs.map((s) => s.legal);
+  const model = getLoadedModel(startEffBB);
 
-  if (state.street === 'preflop') {
-    const startEffBB = Math.min(hero.stack + hero.handBet, opp.stack + opp.handBet) / bb;
-    const depth = closestStackDepth(startEffBB);
-    const spot = detectPreflopSpotForCoach(state, heroSeat);
-    const strat = getPreflopStrategy(spot, depth, hc);
+  // If Int8 Neural Deep-CFR model is loaded, use it for true GTO policy & Q-values (plus optional Exploitative Best-Response!)
+  if (model) {
+    const feat = encodeFeatures(state, heroSeat, specs);
+    const nnOut = evalModel(model, feat, legalMask, 1.0);
 
-    // Compute approximate BB EVs grounded in GTO strategy + equity vs range
-    const realizeFactor = isIP ? 1.04 : 0.94;
-    const effEq = Math.min(0.95, eq * realizeFactor);
-
-    if (legal.canFold) {
-      candidates.push({
-        id: 'fold',
-        label: 'Fold',
-        action: { type: 'fold' },
-        evBB: 0,
-        freq: strat.fold,
-        isBest: false,
-      });
+    // Blend preflop chart anchor for ultra-crisp preflop ranges
+    let gtoProbs = [...nnOut.probs];
+    const gtoQ = [...nnOut.qValuesBB];
+    // Anchor Fold EV to 0.0 bb relative to current pot decision for clean readability
+    const foldBase = legalMask[0] ? gtoQ[0] : 0;
+    for (let a = 0; a < NUM_ACTIONS; a++) {
+      if (legalMask[a]) gtoQ[a] = roundChips(gtoQ[a] - foldBase);
     }
 
-    if (legal.canCheck) {
-      const checkEv = roundChips(effEq * potBB);
-      candidates.push({
-        id: 'check',
-        label: 'Check',
-        action: { type: 'check' },
-        evBB: checkEv,
-        freq: strat.call,
-        isBest: false,
-      });
-    } else if (legal.canCall) {
-      const callEv = roundChips(effEq * (potBB + toCallBB) - toCallBB);
-      candidates.push({
-        id: 'call',
-        label: spot === 'btn_open' ? `Limp (${formatPotChips(legal.callAmount, bb)})` : `Call ${formatPotChips(legal.callAmount, bb)}`,
-        action: { type: 'call' },
-        evBB: callEv,
-        freq: strat.call,
-        isBest: false,
-      });
+    if (state.street === 'preflop') {
+      const depth = closestStackDepth(startEffBB);
+      const spot = detectPreflopSpotForCoach(state, heroSeat);
+      const strat = getPreflopStrategy(spot, depth, hc);
+      const prior = new Array<number>(NUM_ACTIONS).fill(0);
+      if (legalMask[0]) prior[0] = strat.fold;
+      if (legalMask[1]) prior[1] = strat.call;
+      const aggIndices = [2, 3, 4, 5, 6].filter((a) => legalMask[a]);
+      if (aggIndices.length > 0 && strat.raise > 0) {
+        const mainAgg =
+          startEffBB <= 18 && legalMask[6]
+            ? 6
+            : spot === 'btn_open' && legalMask[2]
+              ? 2
+              : spot === 'bb_vs_open' && legalMask[3]
+                ? 3
+                : aggIndices[0];
+        for (const idx of aggIndices) {
+          prior[idx] = idx === mainAgg ? strat.raise * 0.8 : (strat.raise * 0.2) / aggIndices.length;
+        }
+      }
+      const pSum = prior.reduce((a, b) => a + b, 0);
+      if (pSum > 1e-6) {
+        gtoProbs = gtoProbs.map((p, a) => (legalMask[a] ? 0.55 * p + 0.45 * (prior[a] / pSum) : 0));
+      }
     }
 
-    if (legal.canRaise || legal.canBet) {
-      const stdTarget =
-        spot === 'btn_open'
-          ? roundChips(bb * (depth === 25 ? 2.1 : 2.5))
-          : spot === 'bb_vs_limp'
-            ? roundChips(bb * 3.5)
-            : spot === 'bb_vs_open'
-              ? roundChips(state.currentBet * 3.6)
-              : spot === 'btn_vs_3bet'
-                ? roundChips(state.currentBet * 2.35)
-                : legal.maxRaiseTo;
-      const clamped = roundChips(
-        Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, stdTarget)),
+    let finalProbs = gtoProbs;
+    let finalQ = gtoQ;
+    let exploitNotes: string[] = [];
+
+    if (mode === 'exploitative' && options.villainProfile) {
+      const exp = applyExploitativeAdjustment(
+        state,
+        heroSeat,
+        gtoProbs,
+        gtoQ,
+        specs,
+        options.villainProfile,
+        1.15,
       );
-      const addedBB = (clamped - hero.streetBet) / bb;
-      // Fold equity estimate in HU preflop
-      const foldEq =
-        spot === 'btn_open'
-          ? 0.28
-          : spot === 'bb_vs_limp'
-            ? 0.36
-            : spot === 'bb_vs_open'
-              ? 0.44
-              : 0.48;
-      // Blend equity-based EV with GTO preference bonus so chart best move aligns cleanly
-      const calledPotBB = potBB + addedBB + Math.max(0, clamped - opp.streetBet) / bb;
-      const eqWhenCalled = Math.max(0.24, effEq - 0.05);
-      const rawRaiseEv =
-        foldEq * potBB + (1 - foldEq) * (eqWhenCalled * calledPotBB - addedBB);
-      const gtoAlign = (strat.raise - Math.max(strat.call, strat.fold)) * 0.9;
-      const raiseEv = roundChips(rawRaiseEv + gtoAlign);
+      finalProbs = exp.probs;
+      finalQ = exp.qValuesBB.map(roundChips);
+      exploitNotes = exp.notes;
+    }
 
+    const candidates: CoachCandidate[] = [];
+    for (let a = 0; a < NUM_ACTIONS; a++) {
+      if (!specs[a].legal) continue;
       candidates.push({
-        id: 'raise',
-        label:
-          clamped >= legal.maxRaiseTo
-            ? `All-In ${formatPotChips(clamped, bb)}`
-            : `Raise to ${formatPotChips(clamped, bb)}`,
-        action: {
-          type: clamped >= legal.maxRaiseTo ? 'all_in' : 'raise',
-          amount: clamped,
-        },
-        evBB: raiseEv,
-        freq: strat.raise,
+        id: `abs_${a}`,
+        label: specs[a].label,
+        action: specs[a].action,
+        evBB: roundChips(finalQ[a]),
+        freq: Math.round(finalProbs[a] * 100) / 100,
+        gtoFreq: Math.round(gtoProbs[a] * 100) / 100,
+        gtoEvBB: roundChips(gtoQ[a]),
         isBest: false,
       });
     }
 
-    // Mark best candidate (prefer highest GTO frequency, break ties by EV)
     candidates.sort((a, b) => b.freq - a.freq || b.evBB - a.evBB);
     if (candidates.length > 0) candidates[0].isBest = true;
-
     const best = candidates[0];
+
+    const eqPct = Math.round(eq * 100);
+    const poPct = Math.round(potOdds * 100);
+    const summary =
+      mode === 'exploitative' && exploitNotes.length > 0
+        ? `Exploitative adjust: ${best.label} (${Math.round(best.freq * 100)}% vs ${Math.round((best.gtoFreq ?? best.freq) * 100)}% GTO). ${exploitNotes[0]}`
+        : legal.canCall
+          ? `Deep-CFR (${model.tag}): ${best.label} (${Math.round(best.freq * 100)}% freq, ${best.evBB >= 0 ? '+' : ''}${best.evBB.toFixed(2)} bb). You hold ${eqPct}% equity vs range needing ${poPct}% pot odds.`
+          : `Deep-CFR (${model.tag}): ${best.label} (${Math.round(best.freq * 100)}% freq, ${best.evBB >= 0 ? '+' : ''}${best.evBB.toFixed(2)} bb) with ${eqPct}% range equity on a ${boardTex.tags.join(', ').toLowerCase()} board.`;
+
     return {
       street: state.street,
       heroSeat,
+      mode,
+      engineSource: 'neural',
+      modelTag: model.tag,
       handClass: hc,
       handLabel: handCtx.label,
       equityPct: Math.round(eq * 1000) / 10,
       potOddsPct: Math.round(potOdds * 1000) / 10,
       mdfPct: Math.round(mdf * 100),
       spr: Math.round(spr * 10) / 10,
-      boardTags: ['Preflop', `${Math.round(startEffBB)}bb eff`],
-      drawLabel: null,
+      boardTags: state.board.length ? boardTex.tags : ['Preflop', `${Math.round(startEffBB)}bb eff`],
+      drawLabel: drawLabelOf(handCtx.drawType),
+      exploitNotes,
       candidates,
       recommended: best,
-      summary: `${hc} (${Math.round(eq * 100)}% eq vs range): ${strat.note}`,
+      summary,
     };
   }
 
-  // POSTFLOP EV MODEL
+  // Fallback MC/EV engine (used in unit tests before binary models are loaded)
+  const isIP = heroSeat === state.buttonSeat;
   const realize = state.street === 'river' ? 1.0 : isIP ? 1.03 : 0.95;
   const effEq = Math.min(0.98, Math.max(0.02, eq * realize));
+  const candidates: CoachCandidate[] = [];
 
   if (legal.canFold) {
     candidates.push({
@@ -242,136 +261,85 @@ export function analyzeSpot(
       isBest: false,
     });
   }
-
   if (legal.canCheck) {
-    const checkEv = roundChips(effEq * potBB);
     candidates.push({
       id: 'check',
       label: 'Check',
       action: { type: 'check' },
-      evBB: checkEv,
+      evBB: roundChips(effEq * potBB),
       freq: 0,
       isBest: false,
     });
   } else if (legal.canCall) {
-    const impliedBB =
-      state.street !== 'river' && handCtx.drawOuts >= 8
-        ? Math.min(effStackBB, potBB * 0.35) * 0.16
-        : 0;
-    const callEv = roundChips(effEq * (potBB + toCallBB) - toCallBB + impliedBB);
     candidates.push({
       id: 'call',
       label: `Call ${formatPotChips(legal.callAmount, bb)}`,
       action: { type: 'call' },
-      evBB: callEv,
+      evBB: roundChips(effEq * (potBB + toCallBB) - toCallBB),
+      freq: 0,
+      isBest: false,
+    });
+  }
+  if (legal.canBet || legal.canRaise) {
+    const target = roundChips(
+      Math.max(
+        legal.minRaiseTo,
+        Math.min(
+          legal.maxRaiseTo,
+          legal.canBet ? state.pot * 0.66 : state.currentBet * 2.7,
+        ),
+      ),
+    );
+    const addedBB = (target - hero.streetBet) / bb;
+    const oppCallBB = Math.max(0, (target - opp.streetBet) / bb);
+    const foldEq = Math.min(0.55, oppCallBB / (potBB + oppCallBB));
+    const ev = roundChips(
+      foldEq * potBB + (1 - foldEq) * (effEq * (potBB + addedBB + oppCallBB) - addedBB),
+    );
+    candidates.push({
+      id: 'agg',
+      label:
+        target >= legal.maxRaiseTo
+          ? `All-In ${formatPotChips(target, bb)}`
+          : `${legal.canBet ? 'Bet' : 'Raise'} ${formatPotChips(target, bb)}`,
+      action: {
+        type: target >= legal.maxRaiseTo ? 'all_in' : legal.canBet ? 'bet' : 'raise',
+        amount: target,
+      },
+      evBB: ev,
       freq: 0,
       isBest: false,
     });
   }
 
-  if (legal.canBet || legal.canRaise) {
-    const sizingFracs = legal.canBet ? [0.33, 0.7, 1.1] : [0.75];
-    const seenTargets = new Set<number>();
-
-    for (const frac of sizingFracs) {
-      const rawTarget = legal.canBet
-        ? roundChips(state.pot * frac)
-        : roundChips(state.currentBet * 2.6 + state.pot * 0.2);
-      const target = roundChips(
-        Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, rawTarget)),
-      );
-      if (seenTargets.has(target)) continue;
-      seenTargets.add(target);
-
-      const addedBB = (target - hero.streetBet) / bb;
-      const oppCallBB = Math.max(0, (target - opp.streetBet) / bb);
-      // Estimate villain fold frequency via alpha = bet / (pot + bet), adjusted by texture & blockers
-      const baseAlpha = oppCallBB / (potBB + oppCallBB);
-      const blockerBoost = handCtx.hasFlushBlocker ? 0.05 : 0;
-      const wetDiscount = boardTex.wetness > 0.6 ? -0.04 : 0.04;
-      const foldEq = Math.max(0.12, Math.min(0.68, baseAlpha * 0.88 + blockerBoost + wetDiscount));
-
-      // Villain's continuing range is stronger than their full range -> our equity drops slightly when called
-      const eqDrop = state.street === 'river'
-        ? Math.min(0.28, foldEq * 0.55)
-        : Math.min(0.18, foldEq * 0.32);
-      const eqWhenCalled = Math.max(0.05, effEq - eqDrop * (1 - effEq * 0.65));
-
-      const evBet = roundChips(
-        foldEq * potBB + (1 - foldEq) * (eqWhenCalled * (potBB + addedBB + oppCallBB) - addedBB),
-      );
-
-      const pctLabel = Math.round((target / Math.max(1, state.pot)) * 100);
-      const isJam = target >= legal.maxRaiseTo;
-      const label = isJam
-        ? `All-In ${formatPotChips(target, bb)}`
-        : legal.canBet
-          ? `Bet ${pctLabel}% (${formatPotChips(target, bb)})`
-          : `Raise to ${formatPotChips(target, bb)}`;
-
-      candidates.push({
-        id: isJam ? 'all_in' : `agg_${target}`,
-        label,
-        action: {
-          type: isJam ? 'all_in' : legal.canBet ? 'bet' : 'raise',
-          amount: target,
-        },
-        evBB: evBet,
-        freq: 0,
-        isBest: false,
-      });
-    }
-  }
-
-  // Softmax over EV (temperature scales with pot size) to produce GTO-like mixed frequencies
   candidates.sort((a, b) => b.evBB - a.evBB);
   const maxEv = candidates[0]?.evBB ?? 0;
-  const temp = Math.max(0.35, potBB * 0.075);
-  const exps = candidates.map((c) => {
-    const diff = c.evBB - maxEv;
-    return diff < -temp * 3.5 ? 0 : Math.exp(diff / temp);
-  });
-  const expSum = exps.reduce((a, b) => a + b, 0) || 1;
+  const temp = Math.max(0.4, potBB * 0.08);
+  const exps = candidates.map((c) => Math.exp(Math.max(-6, (c.evBB - maxEv) / temp)));
+  const eSum = exps.reduce((a, b) => a + b, 0) || 1;
   candidates.forEach((c, i) => {
-    c.freq = Math.round((exps[i] / expSum) * 100) / 100;
+    c.freq = Math.round((exps[i] / eSum) * 100) / 100;
   });
   if (candidates.length > 0) candidates[0].isBest = true;
-
-  const best = candidates[0];
-  let summary = '';
-  if (legal.canCall) {
-    const eqPct = Math.round(eq * 100);
-    const poPct = Math.round(potOdds * 100);
-    if (best.action.type === 'fold') {
-      summary = `Fold (${eqPct}% equity vs range; need ${poPct}% pot odds). Continuing loses ${Math.abs(candidates.find((c) => c.action.type === 'call')?.evBB ?? 0).toFixed(2)} bb.`;
-    } else if (best.action.type === 'call') {
-      summary = `Call is best (+${best.evBB.toFixed(2)} bb EV). You hold ${eqPct}% equity needing ${poPct}% pot odds${handCtx.drawType !== 'none' ? ` with a ${drawLabelOf(handCtx.drawType)}` : ''}.`;
-    } else {
-      summary = `${best.label} maximizes EV (+${best.evBB.toFixed(2)} bb) with ${eqPct}% equity and strong fold equity.`;
-    }
-  } else {
-    const eqPct = Math.round(eq * 100);
-    if (best.action.type === 'check') {
-      summary = `Check (${eqPct}% equity vs range) — protects your checking range and controls pot size on a ${boardTex.tags.join(', ').toLowerCase()} board.`;
-    } else {
-      summary = `${best.label} (+${best.evBB.toFixed(2)} bb EV) — ${eq >= 0.6 ? 'extracts strong value' : 'leverages fold equity & draw/blocker playability'} (${eqPct}% equity).`;
-    }
-  }
 
   return {
     street: state.street,
     heroSeat,
+    mode,
+    engineSource: 'mc',
+    modelTag: null,
     handClass: hc,
     handLabel: handCtx.label,
     equityPct: Math.round(eq * 1000) / 10,
     potOddsPct: Math.round(potOdds * 1000) / 10,
     mdfPct: Math.round(mdf * 100),
     spr: Math.round(spr * 10) / 10,
-    boardTags: boardTex.tags,
+    boardTags: state.board.length ? boardTex.tags : ['Preflop'],
     drawLabel: drawLabelOf(handCtx.drawType),
+    exploitNotes: [],
     candidates,
-    recommended: best,
-    summary,
+    recommended: candidates[0],
+    summary: `${candidates[0].label} (+${candidates[0].evBB.toFixed(2)} bb EV) with ${Math.round(eq * 100)}% equity vs range.`,
   };
 }
 
@@ -409,10 +377,10 @@ export function auditPlayerAction(
   const evLossBB = Math.max(0, roundChips(best.evBB - chosenEvBB));
 
   let grade: ActionGrade;
-  if (evLossBB <= 0.12 || (matched && matched.freq >= 0.28)) grade = 'Best';
-  else if (evLossBB <= 0.45) grade = 'Good';
-  else if (evLossBB <= 1.2) grade = 'Inaccuracy';
-  else if (evLossBB <= 2.6) grade = 'Mistake';
+  if (evLossBB <= 0.14 || (matched && matched.freq >= 0.25)) grade = 'Best';
+  else if (evLossBB <= 0.48) grade = 'Good';
+  else if (evLossBB <= 1.25) grade = 'Inaccuracy';
+  else if (evLossBB <= 2.75) grade = 'Mistake';
   else grade = 'Blunder';
 
   return {

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { RotateCcw, Volume2, VolumeX, X } from 'lucide-react';
+import { OPPONENT_ARCHETYPES } from '../engine/exploiter';
 import type { BotDifficulty, GameFormat } from '../engine/types';
 import type { AppSettings } from '../utils/storage';
 
@@ -9,10 +10,12 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const DIFFICULTIES: { id: BotDifficulty; name: string; desc: string }[] = [
-  { id: 'reg', name: 'Club Reg', desc: 'Solid TAG, slightly tighter preflop' },
-  { id: 'shark', name: 'Shark (GTO)', desc: 'Mixed ranges, blockers & polarized lines' },
-  { id: 'lag', name: 'Maniac LAG', desc: 'High 3-betting, wide floats & pressure' },
+const ARCHETYPE_ORDER: BotDifficulty[] = ['adaptive', 'gto', 'nit', 'station', 'maniac'];
+
+const EXPLOIT_LEVELS = [
+  { val: 0.6, label: 'Subtle' },
+  { val: 1.0, label: 'Balanced' },
+  { val: 1.45, label: 'Ruthless' },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -60,7 +63,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="w-full max-w-md max-h-[90dvh] bg-[#1c2029] border border-white/12 rounded-t-3xl sm:rounded-2xl flex flex-col overflow-hidden animate-sheet-up">
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
-          <h2 className="text-base font-bold text-white">Table Settings</h2>
+          <h2 className="text-base font-bold text-white">Table & AI Settings</h2>
           <button
             type="button"
             onClick={onClose}
@@ -86,29 +89,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
-          {/* AI Opponent */}
+          {/* AI Opponent Archetype */}
           <div>
             <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">
               AI Opponent
             </div>
-            <div className="grid grid-cols-3 gap-1.5">
-              {DIFFICULTIES.map((d) => (
-                <button
-                  key={d.id}
-                  type="button"
-                  onClick={() => setDraft({ ...draft, difficulty: d.id })}
-                  className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
-                    draft.difficulty === d.id
-                      ? 'bg-[#f5c430]/15 border-[#f5c430] text-white'
-                      : 'bg-[#13161c] border-white/10 text-slate-300 hover:bg-white/5'
-                  }`}
-                >
-                  <div className="text-xs font-bold">{d.name}</div>
-                  <div className="text-[10px] text-slate-400 leading-tight mt-0.5">{d.desc}</div>
-                </button>
-              ))}
+            <div className="space-y-1.5">
+              {ARCHETYPE_ORDER.map((id) => {
+                const a = OPPONENT_ARCHETYPES[id];
+                const active = draft.difficulty === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, difficulty: id })}
+                    className={`w-full p-2.5 rounded-xl border text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                      active
+                        ? 'bg-[#f5c430]/15 border-[#f5c430] text-white'
+                        : 'bg-[#13161c] border-white/10 text-slate-300 hover:bg-white/5'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-bold flex items-center gap-1.5">
+                        {a.name}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-slate-300 font-semibold">
+                          {a.badge}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">{a.shortDesc}</div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
+
+          {/* Adaptive Exploit Intensity */}
+          {draft.difficulty === 'adaptive' && (
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                Exploitation Intensity
+              </div>
+              <div className="grid grid-cols-3 gap-1 bg-[#13161c] p-1 rounded-xl border border-white/10">
+                {EXPLOIT_LEVELS.map((lv) => (
+                  <button
+                    key={lv.label}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, exploitStrength: lv.val })}
+                    className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      Math.abs(draft.exploitStrength - lv.val) < 0.1
+                        ? 'bg-[#f5c430] text-[#13161c]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {lv.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Format & Stack Depth */}
           <div className="grid grid-cols-2 gap-3">
@@ -159,6 +198,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Toggles */}
           <div className="divide-y divide-white/8 border-t border-white/8 pt-1">
+            <ToggleRow
+              label="TV-Style All-In Runouts"
+              sub="Pause per street with live win% equity badges on all-ins"
+              checked={draft.allInRunoutDrama}
+              onChange={(v) => setDraft({ ...draft, allInRunoutDrama: v })}
+            />
             <ToggleRow
               label="4-Color Deck"
               sub="Green clubs, blue diamonds, red hearts, black spades"

@@ -1,3 +1,4 @@
+import type { Card } from '../engine/cards';
 import type { HandState, PlayerAction, SeatIndex, TableConfig } from '../engine/types';
 
 export interface RoomSeatInfo {
@@ -15,11 +16,17 @@ export interface ChatMessage {
   system?: boolean;
 }
 
+export interface RoomOptions {
+  shotClockSec: 0 | 30 | 60;
+  rabbitHuntEnabled: boolean;
+}
+
 export type SanitizedHandState = Omit<HandState, 'deck'>;
 
 export interface RoomSnapshot {
   roomCode: string;
   config: TableConfig;
+  options: RoomOptions;
   seats: [RoomSeatInfo | null, RoomSeatInfo | null];
   spectatorCount: number;
   handNumber: number;
@@ -27,6 +34,11 @@ export interface RoomSnapshot {
   hand: SanitizedHandState | null;
   yourSeat: SeatIndex | null;
   matchWinner: SeatIndex | null;
+  turnDeadlineMs: number | null;
+  /** Seats that voluntarily clicked "Show Hand" after winning by fold */
+  shownSeats: SeatIndex[];
+  /** Undealt cards revealed when a player triggers Rabbit Hunt after a pre-river fold */
+  rabbitCards: Card[] | null;
   chat: ChatMessage[];
 }
 
@@ -37,12 +49,16 @@ export type ClientMessage =
       token: string;
       preferredSeat?: SeatIndex;
       config?: Partial<TableConfig>;
+      options?: Partial<RoomOptions>;
     }
   | { type: 'sit'; seat: SeatIndex }
   | { type: 'start_hand' }
   | { type: 'action'; action: PlayerAction }
   | { type: 'next_hand' }
-  | { type: 'reset_match'; config?: Partial<TableConfig> }
+  | { type: 'reset_match'; config?: Partial<TableConfig>; options?: Partial<RoomOptions> }
+  | { type: 'show_hand' }
+  | { type: 'rabbit_hunt' }
+  | { type: 'timeout_check' }
   | { type: 'chat'; text: string }
   | { type: 'ping' };
 

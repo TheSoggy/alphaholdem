@@ -91,7 +91,7 @@ describe('AI, Coach, and Spot Trainer', () => {
       });
       let guard = 0;
       while (!state.result && guard++ < 40) {
-        const diff = state.toAct === 0 ? 'shark' : 'lag';
+        const diff = state.toAct === 0 ? 'gto' : 'maniac';
         const act = chooseBotAction(state, diff, rng);
         state = applyAction(state, act);
       }

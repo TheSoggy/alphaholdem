@@ -1,8 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { CoachAnalysis } from './engine/coach';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CoachAnalysis, CoachMode } from './engine/coach';
+import {
+  createEmptyOpponentProfile,
+  FIXED_ARCHETYPE_PROFILES,
+  generateLeakReport,
+  OPPONENT_ARCHETYPES,
+  updateOpponentProfile,
+} from './engine/exploiter';
+import type { OpponentProfile } from './engine/exploiter';
 import { applyAction, createHand, otherSeat } from './engine/game';
 import type {
-  BotDifficulty,
   HandState,
   PlayerAction,
   SavedHand,
@@ -17,28 +24,25 @@ import { OnlineH2H } from './components/OnlineH2H';
 import { PokerTable } from './components/PokerTable';
 import { PreflopCharts } from './components/PreflopCharts';
 import { SettingsModal } from './components/SettingsModal';
+import { SpotLab } from './components/SpotLab';
 import { SpotTrainer } from './components/SpotTrainer';
 import { StatsModal } from './components/StatsModal';
-import { TopBar } from './components/TopBar';
+import { MobileBottomNav, TopBar } from './components/TopBar';
 import type { AppMode } from './components/TopBar';
 import { playSound } from './utils/sound';
 import {
+  loadOpponentProfile,
   loadSavedHands,
   loadSettings,
   loadStats,
   persistSavedHands,
+  saveOpponentProfile,
   saveSettings,
   saveStats,
   updateStatsWithHand,
 } from './utils/storage';
 import type { AppSettings } from './utils/storage';
 import { engineClient } from './worker/engineClient';
-
-const BOT_NAMES: Record<BotDifficulty, { name: string; tag: string }> = {
-  reg: { name: 'Club Reg', tag: 'TAG AI' },
-  shark: { name: 'AlphaShark', tag: 'GTO AI' },
-  lag: { name: 'HyperLAG', tag: 'LAG AI' },
-};
 
 function configFromSettings(s: AppSettings): TableConfig {
   return {
@@ -67,7 +71,7 @@ function makeFreshAiHand(
   buttonSeat: SeatIndex,
   stacks: [number, number],
 ): HandState {
-  const bot = BOT_NAMES[settings.difficulty];
+  const bot = OPPONENT_ARCHETYPES[settings.difficulty];
   return createHand({
     handNumber,
     config: configFromSettings(settings),
@@ -81,6 +85,7 @@ export function App() {
   const initialRoom = getInitialRoomParam();
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [mode, setMode] = useState<AppMode>(initialRoom ? 'online' : 'play');
+  const [neuralReady, setNeuralReady] = useState(false);
 
   const [hand, setHand] = useState<HandState>(() => {
     const init = loadSettings();
@@ -92,19 +97,34 @@ export function App() {
 
   const [savedHands, setSavedHands] = useState<SavedHand[]>(() => loadSavedHands());
   const [stats, setStats] = useState<SessionStats>(() => loadStats());
+  const [heroProfile, setHeroProfile] = useState<OpponentProfile>(() => loadOpponentProfile());
 
   const [coachOpen, setCoachOpen] = useState(false);
+  const [coachMode, setCoachMode] = useState<CoachMode>('gto');
   const [coachLoading, setCoachLoading] = useState(false);
   const [coachAnalysis, setCoachAnalysis] = useState<CoachAnalysis | null>(null);
 
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewHandId, setReviewHandId] = useState<string | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [statsInitialTab, setStatsInitialTab] = useState<'hud' | 'leaks'>('hud');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [onlineConnected, setOnlineConnected] = useState(false);
 
   const recordedHandKeyRef = useRef<string>('');
   const latestSavedIdRef = useRef<string | null>(null);
+
+  // Load quantized Int8 Deep-CFR models (`holdem_100bb.bin` & `holdem_25bb.bin`) inside Web Worker on boot
+  useEffect(() => {
+    engineClient
+      .initModels()
+      .then((loaded) => {
+        if (loaded.length > 0) setNeuralReady(true);
+      })
+      .catch(() => {});
+  }, []);
+
+  const leaksCount = useMemo(() => generateLeakReport(heroProfile).length, [heroProfile]);
 
   const recordCompletedHand = useCallback(
     (completed: HandState, heroSeat: SeatIndex, oppName: string, handMode: 'ai' | 'online') => {
@@ -143,11 +163,18 @@ export function App() {
         saveStats(next);
         return next;
       });
+
+      // Update Hero's persistent Bayesian Opponent Profile so Adaptive Shark learns Hero's real leaks!
+      setHeroProfile((prev) => {
+        const next = updateOpponentProfile(prev, completed, heroSeat);
+        saveOpponentProfile(next);
+        return next;
+      });
     },
     [],
   );
 
-  // Record finished AI hand once + detect SNG match winner + sound feedback
+  // Record finished AI hand + sound + SNG bustout check
   useEffect(() => {
     if (!hand.result) return;
     const key = `${hand.handNumber}_${hand.actions.length}`;
@@ -157,7 +184,7 @@ export function App() {
     const heroWon = hand.result.winners.includes(0);
     playSound(heroWon ? 'win' : 'lose', settings.soundEnabled);
 
-    recordCompletedHand(hand, 0, BOT_NAMES[settings.difficulty].name, 'ai');
+    recordCompletedHand(hand, 0, OPPONENT_ARCHETYPES[settings.difficulty].name, 'ai');
 
     if (hand.config.format === 'sng') {
       if (hand.players[0].stack <= 0) setMatchWinner(1);
@@ -165,7 +192,7 @@ export function App() {
     }
   }, [hand, settings.difficulty, settings.soundEnabled, recordCompletedHand]);
 
-  // Bot turn orchestration via Web Worker
+  // Bot turn orchestration via Web Worker (Deep-CFR Neural + Bayesian Exploiter)
   useEffect(() => {
     if (mode !== 'play' || hand.result || hand.toAct !== 1) {
       setBotThinking(false);
@@ -177,11 +204,11 @@ export function App() {
     const startedAt = Date.now();
 
     engineClient
-      .getBotAction(hand, settings.difficulty)
+      .getBotAction(hand, settings.difficulty, heroProfile, settings.exploitStrength)
       .then((botAct) => {
         if (cancelled) return;
         const elapsed = Date.now() - startedAt;
-        const delay = Math.max(0, 360 - elapsed);
+        const delay = Math.max(0, 340 - elapsed);
         window.setTimeout(() => {
           if (cancelled) return;
           setBotThinking(false);
@@ -202,9 +229,9 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [hand, mode, settings.difficulty, settings.soundEnabled]);
+  }, [hand, mode, settings.difficulty, settings.exploitStrength, settings.soundEnabled, heroProfile]);
 
-  // Live Coach computation (when Coach Drawer is open OR live hint pill is enabled)
+  // Live Coach computation (supports both Pure GTO and Exploitative counter vs current opponent!)
   useEffect(() => {
     if (mode !== 'play' || hand.result || hand.toAct !== 0) {
       setCoachAnalysis(null);
@@ -217,8 +244,19 @@ export function App() {
 
     let cancelled = false;
     setCoachLoading(true);
+    const oppProfileForCoach =
+      settings.difficulty === 'nit' ||
+      settings.difficulty === 'station' ||
+      settings.difficulty === 'maniac'
+        ? FIXED_ARCHETYPE_PROFILES[settings.difficulty]
+        : FIXED_ARCHETYPE_PROFILES.gto;
+
     engineClient
-      .analyzeSpot(hand, 0, coachOpen ? 650 : 320)
+      .analyzeSpot(hand, 0, {
+        iterations: coachOpen ? 550 : 300,
+        mode: coachMode,
+        villainProfile: oppProfileForCoach,
+      })
       .then((res) => {
         if (!cancelled) {
           setCoachAnalysis(res);
@@ -232,7 +270,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [hand, mode, coachOpen, settings.showLiveCoachHint]);
+  }, [hand, mode, coachOpen, coachMode, settings.showLiveCoachHint, settings.difficulty, neuralReady]);
 
   const handleHeroAction = useCallback(
     (action: PlayerAction) => {
@@ -284,7 +322,6 @@ export function App() {
     if (resetTable) {
       handleRematch(next);
     } else {
-      // Update player display name live
       setHand((cur) => ({
         ...cur,
         players: [
@@ -295,7 +332,7 @@ export function App() {
     }
   };
 
-  const botMeta = BOT_NAMES[settings.difficulty];
+  const botMeta = OPPONENT_ARCHETYPES[settings.difficulty];
 
   return (
     <div className="h-full w-full flex flex-col bg-[#13161c] text-[#f4f4f6] overflow-hidden">
@@ -304,12 +341,17 @@ export function App() {
         onSelectMode={setMode}
         netBB={stats.netBB}
         savedHandsCount={savedHands.length}
+        leaksCount={leaksCount}
+        neuralReady={neuralReady}
         onlineConnected={onlineConnected}
         onOpenReview={() => {
           setReviewHandId(savedHands[0]?.id ?? null);
           setReviewOpen(true);
         }}
-        onOpenStats={() => setStatsOpen(true)}
+        onOpenStats={(tab = 'hud') => {
+          setStatsInitialTab(tab);
+          setStatsOpen(true);
+        }}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -319,7 +361,8 @@ export function App() {
           heroSeat={0}
           fourColor={settings.fourColor}
           displayBB={settings.displayBB}
-          opponentSubtitle={`${botMeta.tag} · ${settings.format === 'sng' ? 'SNG' : 'Cash'}`}
+          allInRunoutDrama={settings.allInRunoutDrama}
+          opponentSubtitle={`${botMeta.badge} · ${settings.format === 'sng' ? 'SNG' : 'Cash'}`}
           isOpponentThinking={botThinking}
           canReviewHand={savedHands.length > 0}
           showCoachButton
@@ -341,6 +384,7 @@ export function App() {
           playerName={settings.playerName}
           fourColor={settings.fourColor}
           displayBB={settings.displayBB}
+          allInRunoutDrama={settings.allInRunoutDrama}
           initialRoomCode={initialRoom}
           onConnectionChange={setOnlineConnected}
           onHandCompleted={(completed, seat, oppName) =>
@@ -351,12 +395,24 @@ export function App() {
 
       {mode === 'trainer' && <SpotTrainer fourColor={settings.fourColor} />}
 
+      {mode === 'lab' && <SpotLab fourColor={settings.fourColor} heroProfile={heroProfile} />}
+
       {mode === 'ranges' && <PreflopCharts />}
+
+      {/* Mobile-only Thumb Bottom Tab Bar */}
+      <MobileBottomNav
+        mode={mode}
+        onlineConnected={onlineConnected}
+        onSelectMode={setMode}
+      />
 
       {coachOpen && (
         <CoachDrawer
           analysis={coachAnalysis}
           loading={coachLoading}
+          coachMode={coachMode}
+          opponentLabel={botMeta.name}
+          onChangeMode={setCoachMode}
           onApplyAction={hand.toAct === 0 && !hand.result ? handleHeroAction : undefined}
           onClose={() => setCoachOpen(false)}
         />
@@ -374,9 +430,16 @@ export function App() {
       {statsOpen && (
         <StatsModal
           stats={stats}
-          onReset={() => {
+          heroProfile={heroProfile}
+          initialTab={statsInitialTab}
+          onResetStats={() => {
             setStats(EMPTY_STATS);
             saveStats(EMPTY_STATS);
+          }}
+          onResetProfile={() => {
+            const empty = createEmptyOpponentProfile();
+            setHeroProfile(empty);
+            saveOpponentProfile(empty);
           }}
           onClose={() => setStatsOpen(false)}
         />
