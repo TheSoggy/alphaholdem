@@ -43,7 +43,7 @@ function makeFixedState(opts: {
   return state;
 }
 
-function probeModel(tag: '100bb' | '25bb', depthBB: number) {
+function probeModel(tag: '25bb' | '50bb' | '100bb' | '200bb', depthBB: number) {
   const path = resolve(process.cwd(), `public/models/holdem_${tag}.bin`);
   const buf = readFileSync(path);
   const model = loadModelFromBuffer(
@@ -167,5 +167,7 @@ function probeModel(tag: '100bb' | '25bb', depthBB: number) {
   }
 }
 
-probeModel('100bb', 100);
 probeModel('25bb', 25);
+probeModel('50bb', 50);
+probeModel('100bb', 100);
+probeModel('200bb', 200);
