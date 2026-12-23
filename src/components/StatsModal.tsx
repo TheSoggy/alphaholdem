@@ -251,12 +251,13 @@ export const StatsModal: React.FC<StatsModalProps> = ({
                           {lk.severity}
                         </span>
                       </div>
-                      <div className="flex items-center gap-3 text-[11px] tabular-nums text-slate-300">
+                      <div className="flex items-center flex-wrap gap-x-3 gap-y-0.5 text-[11px] tabular-nums text-slate-300">
+                        <span className="text-slate-400 font-semibold">{lk.metricLabel}:</span>
                         <span>
-                          You: <strong className="text-white">{lk.observedPct}%</strong>
+                          You <strong className="text-white">{lk.observedPct}%</strong>
                         </span>
                         <span>
-                          GTO: <strong className="text-emerald-300">{lk.gtoPct}%</strong>
+                          GTO <strong className="text-emerald-300">{lk.gtoPct}%</strong>
                         </span>
                         <span className="text-slate-400">
                           ({lk.trials} spots · {lk.confidencePct}% conf)
