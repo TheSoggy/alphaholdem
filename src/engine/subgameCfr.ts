@@ -28,6 +28,10 @@ export interface SubgameSolveRequest {
   facingBetBB: number;
   nodeLock?: NodeLockConfig;
   iterations?: number;
+  /** Optional custom Hero (acting player) 169-class weights (0..1) from Game-Tree step or manual range */
+  customHeroRange?: Record<string, number>;
+  /** Optional custom Villain (opponent) 169-class weights (0..1) from Game-Tree step or manual Range Editor */
+  customVillainRange?: Record<string, number>;
 }
 
 export interface RangeCellSolution {
@@ -57,6 +61,8 @@ export interface BucketBreakdown {
 export interface SubgameSolution {
   actionLabels: string[];
   actionTypes: ('fold' | 'passive' | 'small' | 'big' | 'all_in')[];
+  /** Chips added (in bb) by each action: 0 for Check/Fold, facingBetBB for Call, bet/raise total for Bet/Raise/All-In */
+  actionSizesBB: number[];
   /** Aggregate frequencies across Hero's entire range */
   aggregateFreqs: number[];
   /** Specific solution for Hero's selected hole cards */
@@ -66,6 +72,11 @@ export interface SubgameSolution {
   heroEquityPct: number;
   /** Full 13x13 postflop matrix (handClass -> solution) */
   matrix: Record<string, RangeCellSolution>;
+  /** Exact Bayes-updated actor range weights (0..1 per handClass) after taking each action (aligned with actionLabels) */
+  heroNextRanges: Record<string, number>[];
+  /** Normalized starting range weights used for actor and opponent (0..1 per handClass) */
+  heroRangeWeights: Record<string, number>;
+  villainRangeWeights: Record<string, number>;
   /** Hand bucket strategy breakdown */
   buckets: BucketBreakdown[];
   /** Range vs Range diagnostics */
@@ -305,13 +316,15 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
   const { heroCards, board, heroIsBtn, effStackBB, potBB, facingBetBB, nodeLock } = req;
   const iterations = req.iterations ?? 140;
 
-  const { heroWeights, villainWeights } = getDefaultPostflopRanges(
+  const defaults = getDefaultPostflopRanges(
     heroIsBtn,
     effStackBB,
     facingBetBB,
     board,
     nodeLock,
   );
+  const heroWeights = req.customHeroRange ?? defaults.heroWeights;
+  const villainWeights = req.customVillainRange ?? defaults.villainWeights;
 
   const heroCombos = buildRepresentativeRange(heroWeights, board, heroCards);
   const vilCombos = buildRepresentativeRange(villainWeights, board);
@@ -361,38 +374,46 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
   const betSizes: number[] = [];
   const actionLabels: string[] = [];
   const actionTypes: ('fold' | 'passive' | 'small' | 'big' | 'all_in')[] = [];
+  const actionSizesBB: number[] = [];
 
   if (!facingBet) {
     actionLabels.push('Check');
     actionTypes.push('passive');
+    actionSizesBB.push(0);
     const b1 = Math.min(S, Math.round(P * 0.33 * 10) / 10);
     const b2 = Math.min(S, Math.round(P * 0.75 * 10) / 10);
     if (b1 < S * 0.8) {
       betSizes.push(b1);
       actionLabels.push(`Bet 33% (${b1} bb)`);
       actionTypes.push('small');
+      actionSizesBB.push(b1);
     }
     if (b2 < S * 0.85 && (betSizes.length === 0 || b2 > betSizes[0] * 1.25)) {
       betSizes.push(b2);
       actionLabels.push(`Bet 75% (${b2} bb)`);
       actionTypes.push('big');
+      actionSizesBB.push(b2);
     }
     betSizes.push(S);
     actionLabels.push(`All-In (${S} bb)`);
     actionTypes.push('all_in');
+    actionSizesBB.push(S);
   } else {
     actionLabels.push('Fold', `Call ${facingBetBB} bb`);
     actionTypes.push('fold', 'passive');
+    actionSizesBB.push(0, facingBetBB);
     const minRaise = Math.min(S, Math.round(facingBetBB * 2.5 * 10) / 10);
     if (minRaise > facingBetBB * 1.2 && minRaise < S * 0.82) {
       betSizes.push(minRaise);
       actionLabels.push(`Raise ${minRaise} bb`);
       actionTypes.push('big');
+      actionSizesBB.push(minRaise);
     }
     if (S > facingBetBB * 1.05) {
       betSizes.push(S);
       actionLabels.push(`All-In (${S} bb)`);
       actionTypes.push('all_in');
+      actionSizesBB.push(S);
     }
   }
 
@@ -685,15 +706,37 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
         ? `Node-Locked: Villain bluff density ${Math.round((nodeLock.targetBluffPct ?? 0.34) * 100)}%`
         : 'Nash Equilibrium (CFR+ Unlocked)';
 
+  const heroNextRanges: Record<string, number>[] = Array.from(
+    { length: numHeroActs },
+    () => ({}),
+  );
+  const heroRangeWeightsOut: Record<string, number> = {};
+  const villainRangeWeightsOut: Record<string, number> = {};
+  for (const hc of ALL_HAND_CLASSES) {
+    heroRangeWeightsOut[hc] = Math.max(0, Math.min(1, heroWeights[hc] ?? 0));
+    villainRangeWeightsOut[hc] = Math.max(0, Math.min(1, villainWeights[hc] ?? 0));
+  }
+  for (const hc of ALL_HAND_CLASSES) {
+    const cell = matrix[hc];
+    const baseW = heroRangeWeightsOut[hc];
+    for (let a = 0; a < numHeroActs; a++) {
+      heroNextRanges[a][hc] = cell ? Math.round(baseW * cell.probs[a] * 1000) / 1000 : 0;
+    }
+  }
+
   return {
     actionLabels,
     actionTypes,
+    actionSizesBB,
     aggregateFreqs: aggFreqs.map((f) => Math.round(f * 100) / 100),
     heroHandClass: heroClass,
     heroProbs,
     heroEvsBB,
     heroEquityPct,
     matrix,
+    heroNextRanges,
+    heroRangeWeights: heroRangeWeightsOut,
+    villainRangeWeights: villainRangeWeightsOut,
     buckets,
     heroRangeEquityPct: Math.round(heroRangeEq * 1000) / 10,
     villainRangeEquityPct: Math.round((1 - heroRangeEq) * 1000) / 10,

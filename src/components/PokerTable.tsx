@@ -3,6 +3,8 @@ import {
   Brain,
   ChevronRight,
   Clock,
+  Dices,
+  FlaskConical,
   History,
   Minus,
   Plus,
@@ -15,6 +17,7 @@ import type { CoachAnalysis } from '../engine/coach';
 import { analyzeHandContext, computeHandVsHandEquity } from '../engine/equity';
 import { getLegalActions, otherSeat, roundChips } from '../engine/game';
 import type { HandState, PlayerAction, SeatIndex } from '../engine/types';
+import { triggerHaptic } from '../utils/haptics';
 import { PlayingCard } from './PlayingCard';
 
 interface PokerTableProps {
@@ -23,6 +26,8 @@ interface PokerTableProps {
   fourColor: boolean;
   displayBB: boolean;
   allInRunoutDrama?: boolean;
+  betPresets?: [number, number, number];
+  showRngPill?: boolean;
   opponentSubtitle?: string;
   isOpponentThinking?: boolean;
   canReviewHand?: boolean;
@@ -38,6 +43,7 @@ interface PokerTableProps {
   onRematch?: () => void;
   onOpenCoach?: () => void;
   onReviewCurrentHand?: () => void;
+  onOpenInSpotLab?: () => void;
 }
 
 export function formatAmount(chips: number, bb: number, displayBB: boolean): string {
@@ -54,6 +60,8 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   fourColor,
   displayBB,
   allInRunoutDrama = true,
+  betPresets = [33, 66, 125],
+  showRngPill = true,
   opponentSubtitle,
   isOpponentThinking = false,
   canReviewHand = false,
@@ -69,6 +77,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   onRematch,
   onOpenCoach,
   onReviewCurrentHand,
+  onOpenInSpotLab,
 }) => {
   const villainSeat = otherSeat(heroSeat);
   const hero = hand.players[heroSeat];
@@ -76,6 +85,19 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   const isHeroTurn = !isSpectator && !hand.result && hand.toAct === heroSeat;
   const legal = useMemo(() => getLegalActions(hand, heroSeat), [hand, heroSeat]);
   const bb = hand.bigBlind;
+
+  // Mixed-Strategy RNG Roll (1..100), refreshes on every new decision point
+  const [rngRoll, setRngRoll] = useState<number>(() => Math.floor(Math.random() * 100) + 1);
+  useEffect(() => {
+    if (isHeroTurn) {
+      setRngRoll(Math.floor(Math.random() * 100) + 1);
+    }
+  }, [isHeroTurn, hand.handNumber, hand.actions.length]);
+
+  const fireAction = (act: PlayerAction) => {
+    triggerHaptic(act.type === 'all_in' ? 'heavy' : act.type === 'fold' ? 'light' : 'medium');
+    onAction(act);
+  };
 
   // TV-Style All-In Street-by-Street Equity Runout state
   const [revealCount, setRevealCount] = useState<number>(hand.board.length);
@@ -194,10 +216,9 @@ export const PokerTable: React.FC<PokerTableProps> = ({
       }
       pushUnique('All-In', legal.maxRaiseTo);
     } else if (legal.canBet) {
-      pushUnique('33%', hand.pot * 0.33);
-      pushUnique('50%', hand.pot * 0.5);
-      pushUnique('75%', hand.pot * 0.75);
-      pushUnique('Pot', hand.pot);
+      for (const pct of betPresets) {
+        pushUnique(`${pct}%`, hand.pot * (pct / 100));
+      }
       pushUnique('All-In', legal.maxRaiseTo);
     } else {
       pushUnique('Min', legal.minRaiseTo);
@@ -206,9 +227,9 @@ export const PokerTable: React.FC<PokerTableProps> = ({
       pushUnique('All-In', legal.maxRaiseTo);
     }
     return list;
-  }, [hand.street, hand.pot, hand.currentBet, legal, bb]);
+  }, [hand.street, hand.pot, hand.currentBet, legal, bb, betPresets]);
 
-  // Desktop keyboard shortcuts
+  // Desktop keyboard shortcuts (F Fold, C Check/Call, R Bet/Raise, A All-In, 1-5 Bet Presets, Space Next)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -234,31 +255,39 @@ export const PokerTable: React.FC<PokerTableProps> = ({
         return;
       }
       if (!isHeroTurn) return;
+      if (key >= '1' && key <= '5' && (legal.canBet || legal.canRaise)) {
+        const idx = Number(key) - 1;
+        if (presets[idx]) {
+          e.preventDefault();
+          setBetTarget(presets[idx].amount);
+        }
+        return;
+      }
       if (key === 'f' && legal.canFold) {
         e.preventDefault();
-        onAction({ type: 'fold' });
+        fireAction({ type: 'fold' });
       } else if (key === 'c') {
         if (legal.canCheck) {
           e.preventDefault();
-          onAction({ type: 'check' });
+          fireAction({ type: 'check' });
         } else if (legal.canCall) {
           e.preventDefault();
-          onAction({ type: 'call' });
+          fireAction({ type: 'call' });
         }
       } else if (key === 'r' && (legal.canBet || legal.canRaise)) {
         e.preventDefault();
-        onAction({
+        fireAction({
           type: betTarget >= legal.maxRaiseTo ? 'all_in' : legal.canBet ? 'bet' : 'raise',
           amount: betTarget,
         });
       } else if (key === 'a' && (legal.canBet || legal.canRaise)) {
         e.preventDefault();
-        onAction({ type: 'all_in', amount: legal.maxRaiseTo });
+        fireAction({ type: 'all_in', amount: legal.maxRaiseTo });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hand.result, isRunningOut, isHeroTurn, legal, betTarget, matchWinner, onAction, onNextHand]);
+  }, [hand.result, isRunningOut, isHeroTurn, legal, betTarget, presets, matchWinner, onAction, onNextHand]);
 
   const heroHandCtx = useMemo(() => {
     if (!hero.holeCards) return null;
@@ -650,6 +679,17 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             ) : (
               <>
                 {extraPostHandActions}
+                {onOpenInSpotLab && hero.holeCards && (
+                  <button
+                    type="button"
+                    onClick={onOpenInSpotLab}
+                    className="px-3 py-2.5 sm:py-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 font-bold text-xs flex items-center gap-1 cursor-pointer shrink-0"
+                    title="Open this hand in Spot Lab 13x13 CFR+ Solver"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Spot Lab</span>
+                  </button>
+                )}
                 {matchWinner !== null ? (
                   <button
                     type="button"
@@ -739,6 +779,18 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             )}
 
             <div className="flex items-center gap-1.5 sm:gap-2">
+              {showRngPill && isHeroTurn && (
+                <button
+                  type="button"
+                  onClick={() => setRngRoll(Math.floor(Math.random() * 100) + 1)}
+                  title="Mixed-Strategy RNG Roll (1-100) — tap to reroll"
+                  className="px-2 py-2.5 sm:py-3 rounded-xl bg-[#1c2029] hover:bg-white/10 border border-purple-400/35 text-purple-200 font-black text-xs flex items-center gap-1 shrink-0 tabular-nums cursor-pointer"
+                >
+                  <Dices className="w-3.5 h-3.5 text-purple-300" />
+                  <span>{rngRoll}</span>
+                </button>
+              )}
+
               {showCoachButton && onOpenCoach && (
                 <button
                   type="button"
@@ -755,7 +807,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               <button
                 type="button"
                 disabled={!isHeroTurn || !legal.canFold}
-                onClick={() => onAction({ type: 'fold' })}
+                onClick={() => fireAction({ type: 'fold' })}
                 className="flex-1 py-2.5 sm:py-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-35 border border-rose-500/40 text-rose-300 font-bold text-xs sm:text-sm flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
               >
                 Fold
@@ -765,7 +817,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               <button
                 type="button"
                 disabled={!isHeroTurn || (!legal.canCheck && !legal.canCall)}
-                onClick={() => onAction({ type: legal.canCheck ? 'check' : 'call' })}
+                onClick={() => fireAction({ type: legal.canCheck ? 'check' : 'call' })}
                 className="flex-[1.2] py-2.5 sm:py-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-35 border border-emerald-400/45 text-emerald-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-1 tabular-nums cursor-pointer disabled:cursor-not-allowed"
               >
                 {legal.canCheck
@@ -780,7 +832,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                 type="button"
                 disabled={!isHeroTurn || (!legal.canBet && !legal.canRaise)}
                 onClick={() =>
-                  onAction({
+                  fireAction({
                     type:
                       betTarget >= legal.maxRaiseTo
                         ? 'all_in'

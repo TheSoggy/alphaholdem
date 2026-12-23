@@ -24,12 +24,15 @@ import { OnlineH2H } from './components/OnlineH2H';
 import { PokerTable } from './components/PokerTable';
 import { PreflopCharts } from './components/PreflopCharts';
 import { SettingsModal } from './components/SettingsModal';
+import { SixMaxTable } from './components/SixMaxTable';
 import { SpotLab } from './components/SpotLab';
+import type { SpotLabPreset } from './components/SpotLab';
 import { SpotTrainer } from './components/SpotTrainer';
 import { StatsModal } from './components/StatsModal';
 import { MobileBottomNav, TopBar } from './components/TopBar';
 import type { AppMode } from './components/TopBar';
 import { isValidSyncKey, normalizeSyncKey, pullCloudSync, pushCloudSync } from './net/syncClient';
+import { decodeHandFromShareParam } from './utils/handShare';
 import { playSound } from './utils/sound';
 import {
   loadOpponentProfile,
@@ -56,13 +59,23 @@ function configFromSettings(s: AppSettings): TableConfig {
   };
 }
 
-function getInitialRoomParam(): string | null {
+function getInitialUrlParams(): {
+  room: string | null;
+  multi: string | null;
+  sharedHand: SavedHand | null;
+} {
   try {
     const params = new URLSearchParams(window.location.search);
-    const code = params.get('room');
-    return code && code.trim().length >= 3 ? code.trim().toUpperCase() : null;
+    const roomRaw = params.get('room');
+    const multiRaw = params.get('multi');
+    const handRaw = params.get('hand');
+    return {
+      room: roomRaw && roomRaw.trim().length >= 3 ? roomRaw.trim().toUpperCase() : null,
+      multi: multiRaw && multiRaw.trim().length >= 3 ? multiRaw.trim().toUpperCase() : null,
+      sharedHand: handRaw ? decodeHandFromShareParam(handRaw) : null,
+    };
   } catch {
-    return null;
+    return { room: null, multi: null, sharedHand: null };
   }
 }
 
@@ -83,10 +96,14 @@ function makeFreshAiHand(
 }
 
 export function App() {
-  const initialRoom = getInitialRoomParam();
+  const initialUrl = useMemo(() => getInitialUrlParams(), []);
+  const initialRoom = initialUrl.room;
+  const initialMulti = initialUrl.multi;
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
-  const [mode, setMode] = useState<AppMode>(initialRoom ? 'online' : 'play');
+  const [mode, setMode] = useState<AppMode>(initialRoom || initialMulti ? 'online' : 'play');
+  const [playVariant, setPlayVariant] = useState<'hu' | '6max'>('hu');
   const [neuralReady, setNeuralReady] = useState(false);
+  const [spotLabPreset, setSpotLabPreset] = useState<SpotLabPreset | null>(null);
 
   const [hand, setHand] = useState<HandState>(() => {
     const init = loadSettings();
@@ -96,7 +113,13 @@ export function App() {
   const [matchWinner, setMatchWinner] = useState<SeatIndex | null>(null);
   const [botThinking, setBotThinking] = useState(false);
 
-  const [savedHands, setSavedHands] = useState<SavedHand[]>(() => loadSavedHands());
+  const [savedHands, setSavedHands] = useState<SavedHand[]>(() => {
+    const loaded = loadSavedHands();
+    if (initialUrl.sharedHand) {
+      return [initialUrl.sharedHand, ...loaded].slice(0, 80);
+    }
+    return loaded;
+  });
   const [stats, setStats] = useState<SessionStats>(() => loadStats());
   const [heroProfile, setHeroProfile] = useState<OpponentProfile>(() => loadOpponentProfile());
 
@@ -105,8 +128,10 @@ export function App() {
   const [coachLoading, setCoachLoading] = useState(false);
   const [coachAnalysis, setCoachAnalysis] = useState<CoachAnalysis | null>(null);
 
-  const [reviewOpen, setReviewOpen] = useState(false);
-  const [reviewHandId, setReviewHandId] = useState<string | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(Boolean(initialUrl.sharedHand));
+  const [reviewHandId, setReviewHandId] = useState<string | null>(
+    initialUrl.sharedHand?.id ?? null,
+  );
   const [statsOpen, setStatsOpen] = useState(false);
   const [statsInitialTab, setStatsInitialTab] = useState<'hud' | 'leaks'>('hud');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -409,6 +434,31 @@ export function App() {
     }
   };
 
+  const handleOpenInSpotLab = useCallback((preset: SpotLabPreset) => {
+    setSpotLabPreset(preset);
+    setMode('lab');
+  }, []);
+
+  const handleOpenCurrentHandInLab = useCallback(() => {
+    const hole = hand.players[0].holeCards;
+    if (!hole) return;
+    const bb = hand.bigBlind;
+    const effRaw = Math.min(hand.startingStacks[0], hand.startingStacks[1]) / bb;
+    const effStackBB: 25 | 50 | 100 | 200 =
+      effRaw <= 36 ? 25 : effRaw <= 72 ? 50 : effRaw <= 145 ? 100 : 200;
+    const facing = Math.max(0, (hand.currentBet - hand.players[0].streetBet) / bb);
+    handleOpenInSpotLab({
+      id: Date.now(),
+      heroCards: hole,
+      board: hand.board.slice(0, 5),
+      heroIsBtn: hand.buttonSeat === 0,
+      effStackBB,
+      potBB: Math.max(2, Math.round(hand.pot / bb)),
+      facingBetBB: Math.round(facing),
+      initialTab: hand.board.length >= 3 ? 'range' : 'hero',
+    });
+  }, [hand, handleOpenInSpotLab]);
+
   const botMeta = OPPONENT_ARCHETYPES[settings.difficulty];
 
   return (
@@ -433,27 +483,73 @@ export function App() {
       />
 
       {mode === 'play' && (
-        <PokerTable
-          hand={hand}
-          heroSeat={0}
-          fourColor={settings.fourColor}
-          displayBB={settings.displayBB}
-          allInRunoutDrama={settings.allInRunoutDrama}
-          opponentSubtitle={`${botMeta.badge} · ${settings.format === 'sng' ? 'SNG' : 'Cash'}`}
-          isOpponentThinking={botThinking}
-          canReviewHand={savedHands.length > 0}
-          showCoachButton
-          liveCoachHint={settings.showLiveCoachHint ? coachAnalysis : null}
-          matchWinner={matchWinner}
-          onAction={handleHeroAction}
-          onNextHand={handleNextHand}
-          onRematch={() => handleRematch()}
-          onOpenCoach={() => setCoachOpen(true)}
-          onReviewCurrentHand={() => {
-            setReviewHandId(latestSavedIdRef.current ?? savedHands[0]?.id ?? null);
-            setReviewOpen(true);
-          }}
-        />
+        <div className="flex-1 min-h-0 flex flex-col">
+          {/* HU vs 6-Max Cash Sub-Switcher */}
+          <div className="shrink-0 flex justify-center pt-1 px-2">
+            <div className="inline-flex items-center gap-0.5 bg-[#1c2029] p-0.5 rounded-lg border border-white/10">
+              <button
+                type="button"
+                onClick={() => setPlayVariant('hu')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                  playVariant === 'hu'
+                    ? 'bg-[#f5c430] text-[#13161c]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Heads-Up (Deep-CFR)
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlayVariant('6max')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                  playVariant === '6max'
+                    ? 'bg-[#f5c430] text-[#13161c]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                6-Max Cash Table
+              </button>
+            </div>
+          </div>
+
+          {playVariant === 'hu' ? (
+            <PokerTable
+              hand={hand}
+              heroSeat={0}
+              fourColor={settings.fourColor}
+              displayBB={settings.displayBB}
+              allInRunoutDrama={settings.allInRunoutDrama}
+              betPresets={settings.betPresets}
+              showRngPill={settings.showRngPill}
+              opponentSubtitle={`${botMeta.badge} · ${settings.format === 'sng' ? 'SNG' : 'Cash'}`}
+              isOpponentThinking={botThinking}
+              canReviewHand={savedHands.length > 0}
+              showCoachButton
+              liveCoachHint={settings.showLiveCoachHint ? coachAnalysis : null}
+              matchWinner={matchWinner}
+              onAction={handleHeroAction}
+              onNextHand={handleNextHand}
+              onRematch={() => handleRematch()}
+              onOpenCoach={() => setCoachOpen(true)}
+              onReviewCurrentHand={() => {
+                setReviewHandId(latestSavedIdRef.current ?? savedHands[0]?.id ?? null);
+                setReviewOpen(true);
+              }}
+              onOpenInSpotLab={handleOpenCurrentHandInLab}
+            />
+          ) : (
+            <SixMaxTable
+              playerName={settings.playerName}
+              startingBB={settings.startingBB}
+              fourColor={settings.fourColor}
+              displayBB={settings.displayBB}
+              soundEnabled={settings.soundEnabled}
+              betPresets={settings.betPresets}
+              showRngPill={settings.showRngPill}
+              autoTopUp={settings.autoTopUp}
+            />
+          )}
+        </div>
       )}
 
       {mode === 'online' && (
@@ -463,6 +559,7 @@ export function App() {
           displayBB={settings.displayBB}
           allInRunoutDrama={settings.allInRunoutDrama}
           initialRoomCode={initialRoom}
+          initialMultiCode={initialMulti}
           onConnectionChange={setOnlineConnected}
           onHandCompleted={(completed, seat, oppName) =>
             recordCompletedHand(completed, seat, oppName, 'online')
@@ -470,9 +567,21 @@ export function App() {
         />
       )}
 
-      {mode === 'trainer' && <SpotTrainer fourColor={settings.fourColor} />}
+      {mode === 'trainer' && (
+        <SpotTrainer
+          fourColor={settings.fourColor}
+          heroProfile={heroProfile}
+          onOpenInSpotLab={handleOpenInSpotLab}
+        />
+      )}
 
-      {mode === 'lab' && <SpotLab fourColor={settings.fourColor} heroProfile={heroProfile} />}
+      {mode === 'lab' && (
+        <SpotLab
+          fourColor={settings.fourColor}
+          heroProfile={heroProfile}
+          initialSpot={spotLabPreset}
+        />
+      )}
 
       {mode === 'ranges' && <PreflopCharts />}
 
@@ -501,6 +610,7 @@ export function App() {
           initialHandId={reviewHandId}
           fourColor={settings.fourColor}
           onImportHands={handleImportHands}
+          onOpenInSpotLab={handleOpenInSpotLab}
           onClose={() => setReviewOpen(false)}
         />
       )}

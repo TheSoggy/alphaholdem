@@ -141,7 +141,7 @@ class EngineClient {
     return { id: req.id, ok: true, type: 'audit_hand', items };
   }
 
-  async initModels(): Promise<('100bb' | '25bb')[]> {
+  async initModels(): Promise<('25bb' | '50bb' | '100bb' | '200bb')[]> {
     const baseUrl =
       typeof window !== 'undefined'
         ? new URL('./models', window.location.href).toString()

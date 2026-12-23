@@ -32,7 +32,7 @@ export interface CoachAnalysis {
   heroSeat: SeatIndex;
   mode: CoachMode;
   engineSource: 'neural' | 'mc';
-  modelTag: '100bb' | '25bb' | null;
+  modelTag: '25bb' | '50bb' | '100bb' | '200bb' | null;
   handClass: string;
   handLabel: string;
   equityPct: number;

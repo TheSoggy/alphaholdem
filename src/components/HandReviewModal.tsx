@@ -6,7 +6,9 @@ import {
   ChevronRight,
   Copy,
   FileUp,
+  FlaskConical,
   History,
+  Link2,
   Loader2,
   Sparkles,
   Upload,
@@ -17,15 +19,18 @@ import type { ActionGrade } from '../engine/coach';
 import { formatPotChips, replayHandToAction } from '../engine/game';
 import { parseImportedHands, SAMPLE_POKERSTARS_HAND } from '../engine/handImport';
 import type { SavedHand } from '../engine/types';
+import { buildShareHandUrl } from '../utils/handShare';
 import { engineClient } from '../worker/engineClient';
 import type { HandAuditItem } from '../worker/engineWorker';
 import { PlayingCard } from './PlayingCard';
+import type { SpotLabPreset } from './SpotLab';
 
 interface HandReviewModalProps {
   hands: SavedHand[];
   initialHandId?: string | null;
   fourColor: boolean;
   onImportHands?: (imported: SavedHand[]) => void;
+  onOpenInSpotLab?: (preset: SpotLabPreset) => void;
   onClose: () => void;
 }
 
@@ -73,6 +78,7 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
   initialHandId,
   fourColor,
   onImportHands,
+  onOpenInSpotLab,
   onClose,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -82,6 +88,7 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
   const [audits, setAudits] = useState<HandAuditItem[]>([]);
   const [auditing, setAuditing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [sharedLink, setSharedLink] = useState(false);
 
   // Import panel state
   const [importOpen, setImportOpen] = useState(false);
@@ -160,6 +167,39 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     });
+  };
+
+  const handleShareLink = () => {
+    if (!selectedHand) return;
+    const url = buildShareHandUrl(selectedHand);
+    navigator.clipboard?.writeText(url).then(() => {
+      setSharedLink(true);
+      setTimeout(() => setSharedLink(false), 1800);
+    });
+  };
+
+  const handleSendToLab = () => {
+    if (!selectedHand || !replayed || !onOpenInSpotLab) return;
+    const hero = selectedHand.heroSeat;
+    const bb = selectedHand.bigBlind;
+    const effRaw = Math.min(selectedHand.startingStacks[0], selectedHand.startingStacks[1]) / bb;
+    const effStackBB: 25 | 50 | 100 | 200 =
+      effRaw <= 36 ? 25 : effRaw <= 72 ? 50 : effRaw <= 145 ? 100 : 200;
+    // Replay state just before the currently highlighted step if hero acted on this step
+    const targetStep = stepIdx > 0 ? stepIdx - 1 : 0;
+    const snap = replayHandToAction(selectedHand, targetStep);
+    const facing = Math.max(0, (snap.currentBet - snap.players[hero].streetBet) / bb);
+    onOpenInSpotLab({
+      id: Date.now(),
+      heroCards: selectedHand.holeCards[hero],
+      board: snap.board,
+      heroIsBtn: hero === selectedHand.buttonSeat,
+      effStackBB,
+      potBB: Math.max(2, Math.round(snap.pot / bb)),
+      facingBetBB: Math.round(facing),
+      initialTab: snap.board.length >= 3 ? 'range' : 'hero',
+    });
+    onClose();
   };
 
   const runImport = (rawText: string) => {
@@ -280,6 +320,28 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
                 {bulkAuditing
                   ? `Auditing ${bulkProgress}/${Math.min(20, hands.length)}...`
                   : `Bulk Audit (${Math.min(20, hands.length)})`}
+              </button>
+            )}
+            {selectedHand && onOpenInSpotLab && (
+              <button
+                type="button"
+                onClick={handleSendToLab}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#f5c430]/20 hover:bg-[#f5c430]/30 border border-[#f5c430]/45 text-xs font-bold text-[#f5c430] cursor-pointer"
+                title="Open current step in Spot Lab 13x13 CFR+ Solver"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                Spot Lab
+              </button>
+            )}
+            {selectedHand && (
+              <button
+                type="button"
+                onClick={handleShareLink}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-semibold text-slate-200 cursor-pointer"
+                title="Copy shareable ?hand=... link"
+              >
+                {sharedLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Link2 className="w-3.5 h-3.5" />}
+                {sharedLink ? 'Link Copied' : 'Share'}
               </button>
             )}
             {selectedHand && (

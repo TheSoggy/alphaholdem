@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AlphaHoldem</string>
+    <string name="title_activity_main">AlphaHoldem</string>
+    <string name="package_name">com.alphaholdem.app</string>
+    <string name="custom_url_scheme">com.alphaholdem.app</string>
+</resources>

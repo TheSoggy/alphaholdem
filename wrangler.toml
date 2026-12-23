@@ -15,6 +15,14 @@ class_name = "HoldemRoom"
 name = "SYNC_VAULT"
 class_name = "SyncVault"
 
+[[durable_objects.bindings]]
+name = "MATCH_LOBBY"
+class_name = "MatchLobby"
+
+[[durable_objects.bindings]]
+name = "MULTI_ROOM"
+class_name = "MultiRoom"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["HoldemRoom"]
@@ -22,3 +30,7 @@ new_sqlite_classes = ["HoldemRoom"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["SyncVault"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["MatchLobby", "MultiRoom"]

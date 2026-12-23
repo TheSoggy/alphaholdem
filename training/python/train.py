@@ -200,7 +200,7 @@ def run_league_benchmark(bin_exe: Path, model_path: Path, depth: int, pairs: int
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AlphaHoldem Deep-CFR Trainer (M4 Pro MPS)")
-    parser.add_argument("--depth", type=int, choices=[25, 100], default=100)
+    parser.add_argument("--depth", type=int, choices=[25, 50, 100, 200], default=100)
     parser.add_argument("--iters", type=int, default=16)
     parser.add_argument("--traversals", type=int, default=7000)
     parser.add_argument("--branch", type=int, default=2)

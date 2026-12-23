@@ -23,6 +23,8 @@ export interface AppSettings {
   autoTopUp: boolean;
   playerName: string;
   syncKey: string;
+  betPresets: [number, number, number];
+  showRngPill: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -38,6 +40,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoTopUp: true,
   playerName: 'Hero',
   syncKey: '',
+  betPresets: [33, 66, 125],
+  showRngPill: true,
 };
 
 const SETTINGS_KEY = 'alphaholdem_settings_v2';

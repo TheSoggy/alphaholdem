@@ -30,8 +30,10 @@ export interface ResBlockWeights {
   ln2: LayerNormParams;
 }
 
+export type ModelTag = '25bb' | '50bb' | '100bb' | '200bb';
+
 export interface AlphaHoldemModel {
-  tag: '100bb' | '25bb';
+  tag: ModelTag;
   inputDim: number;
   hiddenDim: number;
   numBlocks: number;
@@ -46,7 +48,7 @@ export interface NNEvalResult {
   probs: number[];
   qValuesBB: number[];
   stateValueBB: number;
-  modelTag: '100bb' | '25bb';
+  modelTag: ModelTag;
 }
 
 class BinaryReader {
@@ -97,7 +99,7 @@ class BinaryReader {
 
 export function loadModelFromBuffer(
   buf: ArrayBuffer,
-  tag: '100bb' | '25bb' = '100bb',
+  tag: ModelTag = '100bb',
 ): AlphaHoldemModel {
   const r = new BinaryReader(buf);
   const magic = r.readU32();
@@ -232,32 +234,43 @@ export function evalModel(
 }
 
 // Runtime model registry (loaded lazily inside Web Worker or browser)
-const MODEL_REGISTRY: { '100bb': AlphaHoldemModel | null; '25bb': AlphaHoldemModel | null } = {
-  '100bb': null,
+const ALL_MODEL_TAGS: readonly ModelTag[] = ['25bb', '50bb', '100bb', '200bb'];
+
+const MODEL_REGISTRY: Record<ModelTag, AlphaHoldemModel | null> = {
   '25bb': null,
+  '50bb': null,
+  '100bb': null,
+  '200bb': null,
 };
-const LOADING_PROMISES: Partial<Record<'100bb' | '25bb', Promise<AlphaHoldemModel | null>>> = {};
+const LOADING_PROMISES: Partial<Record<ModelTag, Promise<AlphaHoldemModel | null>>> = {};
 
 export function registerLoadedModel(model: AlphaHoldemModel): void {
   MODEL_REGISTRY[model.tag] = model;
 }
 
 export function getLoadedModel(effectiveBB: number): AlphaHoldemModel | null {
-  const prefer: '100bb' | '25bb' = effectiveBB <= 42 ? '25bb' : '100bb';
-  return MODEL_REGISTRY[prefer] ?? MODEL_REGISTRY['100bb'] ?? MODEL_REGISTRY['25bb'];
+  const order: ModelTag[] =
+    effectiveBB <= 36
+      ? ['25bb', '50bb', '100bb', '200bb']
+      : effectiveBB <= 72
+        ? ['50bb', '100bb', '25bb', '200bb']
+        : effectiveBB <= 145
+          ? ['100bb', '200bb', '50bb', '25bb']
+          : ['200bb', '100bb', '50bb', '25bb'];
+  for (const tag of order) {
+    if (MODEL_REGISTRY[tag]) return MODEL_REGISTRY[tag];
+  }
+  return null;
 }
 
-export function getLoadedModelTags(): ('100bb' | '25bb')[] {
-  const tags: ('100bb' | '25bb')[] = [];
-  if (MODEL_REGISTRY['100bb']) tags.push('100bb');
-  if (MODEL_REGISTRY['25bb']) tags.push('25bb');
-  return tags;
+export function getLoadedModelTags(): ModelTag[] {
+  return ALL_MODEL_TAGS.filter((t) => MODEL_REGISTRY[t] !== null);
 }
 
-export async function ensureModelsLoaded(baseUrl = './models'): Promise<('100bb' | '25bb')[]> {
+export async function ensureModelsLoaded(baseUrl = './models'): Promise<ModelTag[]> {
   if (typeof fetch === 'undefined') return getLoadedModelTags();
 
-  const loadOne = async (tag: '100bb' | '25bb'): Promise<AlphaHoldemModel | null> => {
+  const loadOne = async (tag: ModelTag): Promise<AlphaHoldemModel | null> => {
     if (MODEL_REGISTRY[tag]) return MODEL_REGISTRY[tag];
     if (LOADING_PROMISES[tag]) return LOADING_PROMISES[tag]!;
     LOADING_PROMISES[tag] = (async () => {
@@ -276,6 +289,6 @@ export async function ensureModelsLoaded(baseUrl = './models'): Promise<('100bb'
     return LOADING_PROMISES[tag]!;
   };
 
-  await Promise.all([loadOne('100bb'), loadOne('25bb')]);
+  await Promise.all(ALL_MODEL_TAGS.map((t) => loadOne(t)));
   return getLoadedModelTags();
 }

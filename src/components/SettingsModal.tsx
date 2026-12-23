@@ -338,8 +338,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Custom Postflop Bet-Sizing Presets */}
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+              Postflop Bet Sizing Presets (% Pot)
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#13161c] border border-white/12"
+                >
+                  <span className="text-[10px] font-bold text-slate-400">#{idx + 1}</span>
+                  <input
+                    type="number"
+                    min={15}
+                    max={300}
+                    step={5}
+                    value={draft.betPresets[idx]}
+                    onChange={(e) => {
+                      const val = Math.max(15, Math.min(300, Number(e.target.value) || 33));
+                      const next: [number, number, number] = [...draft.betPresets];
+                      next[idx] = val;
+                      setDraft({ ...draft, betPresets: next });
+                    }}
+                    className="w-full bg-transparent text-xs font-black text-white tabular-nums focus:outline-none text-right"
+                  />
+                  <span className="text-[10px] text-slate-400 font-bold">%</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
           {/* Toggles */}
           <div className="divide-y divide-white/8 border-t border-white/8 pt-1">
+            <ToggleRow
+              label="Mixed-Strategy RNG Pill"
+              sub="Auto-rolls 1–100 on every decision to execute mixed GTO frequencies"
+              checked={draft.showRngPill}
+              onChange={(v) => setDraft({ ...draft, showRngPill: v })}
+            />
             <ToggleRow
               label="TV-Style All-In Runouts"
               sub="Pause per street with live win% equity badges on all-ins"

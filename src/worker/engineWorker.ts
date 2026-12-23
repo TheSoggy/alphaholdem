@@ -70,7 +70,7 @@ export interface HandAuditItem {
 }
 
 export type WorkerResponse =
-  | { id: number; ok: true; type: 'init_models'; loaded: ('100bb' | '25bb')[] }
+  | { id: number; ok: true; type: 'init_models'; loaded: ('25bb' | '50bb' | '100bb' | '200bb')[] }
   | { id: number; ok: true; type: 'bot_action'; action: PlayerAction }
   | { id: number; ok: true; type: 'analyze_spot'; analysis: CoachAnalysis | null }
   | { id: number; ok: true; type: 'generate_spot'; spot: TrainingSpot }

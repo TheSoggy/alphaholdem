@@ -65,7 +65,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <span className="text-sm font-bold tracking-tight text-white">AlphaHoldem</span>
               {neuralReady && (
                 <span
-                  title="Deep-CFR Neural Models Loaded (100bb + 25bb)"
+                  title="Deep-CFR Neural Models Loaded (25bb / 50bb / 100bb / 200bb)"
                   className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-sky-500/15 border border-sky-400/30 text-[9px] font-bold text-sky-300"
                 >
                   <Cpu className="w-2.5 h-2.5" />

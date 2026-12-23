@@ -11,17 +11,25 @@
     "preview": "vite preview --host",
     "test": "vitest run",
     "train:100bb": "cd training/python && uv run python train.py --depth 100 --resume --iters 16 --traversals 7000 --branch 2 --epochs 4 --gate-every 4 --arena-pairs 1000",
+    "train:50bb": "cd training/python && uv run python train.py --depth 50 --resume --iters 10 --traversals 6500 --branch 2 --epochs 4 --gate-every 5 --arena-pairs 800",
+    "train:200bb": "cd training/python && uv run python train.py --depth 200 --resume --iters 10 --traversals 6500 --branch 2 --epochs 4 --gate-every 5 --arena-pairs 800",
     "train:25bb": "cd training/python && uv run python train.py --depth 25 --resume --iters 16 --traversals 7000 --branch 2 --epochs 4 --gate-every 4 --arena-pairs 1000",
+    "cap:sync": "VITE_WS_URL=wss://alphaholdem.bryanyang2000.workers.dev pnpm build && npx cap sync",
     "probe": "npx tsx scripts/probe-models.ts",
     "deploy": "pnpm build && npx -y wrangler@4 deploy",
     "deploy:pages": "VITE_WS_URL=wss://alphaholdem.bryanyang2000.workers.dev pnpm build && npx -y wrangler@4 pages deploy dist --project-name alphaholdem --branch main --commit-dirty=true"
   },
   "dependencies": {
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/haptics": "^9.0.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^9.2.0",
+    "@capacitor/ios": "^9.2.0",
     "@cloudflare/workers-types": "^4.20250214.0",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^22.13.4",

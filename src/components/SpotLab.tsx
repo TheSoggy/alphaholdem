@@ -1,19 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
   Brain,
   CheckCircle2,
   Cpu,
   Flame,
   FlaskConical,
+  GitBranch,
   Grid3X3,
   Loader2,
   Lock,
+  Paintbrush,
+  RotateCcw,
   Shuffle,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { Card } from '../engine/cards';
 import {
+  ALL_HAND_CLASSES,
   cardToString,
   handClassOf,
   makeCard,
@@ -36,9 +41,21 @@ import type { HandState, Street } from '../engine/types';
 import { engineClient } from '../worker/engineClient';
 import { PlayingCard } from './PlayingCard';
 
+export interface SpotLabPreset {
+  id: number;
+  heroCards: [Card, Card];
+  board: Card[];
+  heroIsBtn: boolean;
+  effStackBB: 25 | 50 | 100 | 200;
+  potBB: number;
+  facingBetBB: number;
+  initialTab?: 'hero' | 'range' | 'runouts';
+}
+
 interface SpotLabProps {
   fourColor: boolean;
   heroProfile: OpponentProfile;
+  initialSpot?: SpotLabPreset | null;
 }
 
 type SlotTarget =
@@ -47,6 +64,16 @@ type SlotTarget =
 
 type VillainChoice = 'gto' | 'nit' | 'station' | 'maniac' | 'self';
 type SolverTab = 'hero' | 'range' | 'runouts';
+
+interface TreeNode {
+  label: string;
+  actorIsBtn: boolean;
+  potBB: number;
+  facingBetBB: number;
+  effStackBB: number;
+  actorRange?: Record<string, number>;
+  oppRange?: Record<string, number>;
+}
 
 const VILLAIN_OPTIONS: { id: VillainChoice; label: string; desc: string }[] = [
   { id: 'gto', label: 'GTO', desc: 'Nash baseline' },
@@ -72,6 +99,49 @@ function gridHandClass(rowIdx: number, colIdx: number): string {
   if (rowIdx === colIdx) return `${r1}${r2}`;
   if (rowIdx < colIdx) return `${r1}${r2}s`;
   return `${r2}${r1}o`;
+}
+
+function makeRangePreset(
+  preset: 'top20' | 'pairs_broadways' | 'capped' | 'polarized' | 'all',
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  const rankVal = (ch: string) => (RANK_CHARS as readonly string[]).indexOf(ch);
+  for (const hc of ALL_HAND_CLASSES) {
+    const r1 = rankVal(hc[0]);
+    const r2 = rankVal(hc[1]);
+    const suited = hc.endsWith('s');
+    const pair = r1 === r2;
+
+    if (preset === 'all') {
+      out[hc] = 1;
+    } else if (preset === 'top20') {
+      const keep =
+        (pair && r1 >= 5) ||
+        (r1 === 12 && (suited || r2 >= 8)) ||
+        (r1 === 11 && r2 >= 8) ||
+        (suited && r1 >= 9 && r2 >= 7);
+      out[hc] = keep ? 1 : 0;
+    } else if (preset === 'pairs_broadways') {
+      const keep = pair || (r1 >= 8 && r2 >= 8);
+      out[hc] = keep ? 1 : 0;
+    } else if (preset === 'capped') {
+      // Flatting range: excludes AA/KK/QQ/AK, keeps medium pairs, suited connectors, suited broadways
+      const isPremium = (pair && r1 >= 10) || (r1 === 12 && r2 === 11);
+      const keep =
+        !isPremium &&
+        ((pair && r1 >= 1) ||
+          (suited && (r1 >= 8 || r1 - r2 <= 2)) ||
+          (r1 === 12 && r2 >= 6) ||
+          (r1 >= 9 && r2 >= 8));
+      out[hc] = keep ? 1 : 0;
+    } else {
+      // Polarized: top premiums + low suited wheel/connectors bluffs
+      const top = (pair && r1 >= 9) || (r1 === 12 && r2 >= 10) || (suited && r1 === 11 && r2 === 10);
+      const bluff = suited && ((r1 === 12 && r2 <= 4) || (r1 <= 7 && r1 - r2 === 1));
+      out[hc] = top ? 1 : bluff ? 0.75 : 0;
+    }
+  }
+  return out;
 }
 
 function buildCustomHandState(opts: {
@@ -180,7 +250,7 @@ function runoutCellStyle(deltaPct: number): string {
   return 'bg-white/6 border-white/10 text-slate-300';
 }
 
-export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
+export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initialSpot }) => {
   const [heroCards, setHeroCards] = useState<[Card | null, Card | null]>([
     parseCard('As'),
     parseCard('Kh'),
@@ -200,12 +270,18 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
   const [facingBetBB, setFacingBetBB] = useState<number>(0);
   const [villainType, setVillainType] = useState<VillainChoice>('station');
 
-  // Solver View Tabs & Node-Locking State
+  // Solver View Tabs, Node-Locking, Game-Tree Navigation, and Custom Villain Range
   const [solverTab, setSolverTab] = useState<SolverTab>('hero');
   const [nodeLockMode, setNodeLockMode] = useState<NodeLockMode>('nash');
   const [lockFoldPct, setLockFoldPct] = useState<number>(65);
   const [lockBluffPct, setLockBluffPct] = useState<number>(50);
   const [inspectedHandClass, setInspectedHandClass] = useState<string | null>(null);
+
+  // Interactive Game-Tree Stack (empty = root node)
+  const [treePath, setTreePath] = useState<TreeNode[]>([]);
+  // Custom Manual Villain Range override (null = auto GTO preflop range)
+  const [customVillainRange, setCustomVillainRange] = useState<Record<string, number> | null>(null);
+  const [rangeEditorOpen, setRangeEditorOpen] = useState(false);
 
   const [gtoResult, setGtoResult] = useState<CoachAnalysis | null>(null);
   const [expResult, setExpResult] = useState<CoachAnalysis | null>(null);
@@ -216,6 +292,35 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
 
   const [heatmapResult, setHeatmapResult] = useState<RunoutHeatmapResult | null>(null);
   const [heatmapSolving, setHeatmapSolving] = useState(false);
+
+  // Hydrate when opened from "Open in Spot Lab" bridge
+  useEffect(() => {
+    if (!initialSpot) return;
+    setHeroCards([initialSpot.heroCards[0], initialSpot.heroCards[1]]);
+    const nb: (Card | null)[] = [null, null, null, null, null];
+    initialSpot.board.slice(0, 5).forEach((c, idx) => {
+      nb[idx] = c;
+    });
+    setBoardCards(nb);
+    setHeroIsBtn(initialSpot.heroIsBtn);
+    setEffStackBB(initialSpot.effStackBB);
+    setPotBB(Math.max(2, Math.round(initialSpot.potBB)));
+    setFacingBetBB(Math.max(0, Math.round(initialSpot.facingBetBB)));
+    setTreePath([]);
+    setCustomVillainRange(null);
+    if (initialSpot.initialTab) {
+      setSolverTab(initialSpot.initialTab);
+    } else if (initialSpot.board.length >= 3) {
+      setSolverTab('range');
+    } else {
+      setSolverTab('hero');
+    }
+  }, [initialSpot?.id]);
+
+  // Reset game-tree navigation whenever root geometry or board changes
+  useEffect(() => {
+    setTreePath([]);
+  }, [heroCards, boardCards, heroIsBtn, effStackBB, potBB, facingBetBB]);
 
   const usedCards = useMemo(() => {
     const set = new Set<Card>();
@@ -238,11 +343,13 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
   const isPostflop = compactBoard.length >= 3 && validBoardCount;
   const canRunout = (compactBoard.length === 3 || compactBoard.length === 4) && canSolve;
 
-  // Auto-fallback tab if board no longer supports range/runouts
   useEffect(() => {
     if (solverTab === 'range' && !isPostflop) setSolverTab('hero');
     if (solverTab === 'runouts' && !canRunout) setSolverTab('hero');
   }, [solverTab, isPostflop, canRunout]);
+
+  const activeTreeNode: TreeNode | null =
+    treePath.length > 0 ? treePath[treePath.length - 1] : null;
 
   // 1. Hero Hand Deep-CFR + Exploitative Solver
   useEffect(() => {
@@ -294,7 +401,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
     };
   }, [canSolve, heroCards, compactBoard, heroIsBtn, effStackBB, potBB, facingBetBB, villainType, heroProfile]);
 
-  // 2. Real-Time Postflop 13x13 CFR+ Subgame Solver (with True Node-Locking)
+  // 2. Real-Time Postflop 13x13 CFR+ Subgame Solver (Node-Locking + Game-Tree + Custom Villain Range)
   useEffect(() => {
     if (solverTab !== 'range' || !canSolve || !isPostflop || heroCards[0] === null || heroCards[1] === null) {
       return;
@@ -309,16 +416,27 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
           ? { mode: 'villain_bluff', targetBluffPct: lockBluffPct / 100 }
           : { mode: 'nash' };
 
+    const curActorIsBtn = activeTreeNode ? activeTreeNode.actorIsBtn : heroIsBtn;
+    const curPotBB = activeTreeNode ? activeTreeNode.potBB : potBB;
+    const curFacingBB = activeTreeNode ? activeTreeNode.facingBetBB : facingBetBB;
+    const curEffStackBB = activeTreeNode ? activeTreeNode.effStackBB : effStackBB;
+    const curHeroRange = activeTreeNode ? activeTreeNode.actorRange : undefined;
+    const curVilRange = activeTreeNode
+      ? activeTreeNode.oppRange
+      : customVillainRange ?? undefined;
+
     engineClient
       .solveSubgame({
         heroCards: [heroCards[0], heroCards[1]],
         board: compactBoard,
-        heroIsBtn,
-        effStackBB,
-        potBB,
-        facingBetBB,
+        heroIsBtn: curActorIsBtn,
+        effStackBB: curEffStackBB,
+        potBB: curPotBB,
+        facingBetBB: curFacingBB,
         nodeLock,
         iterations: 160,
+        customHeroRange: curHeroRange,
+        customVillainRange: curVilRange,
       })
       .then((res) => {
         if (!cancelled) {
@@ -346,6 +464,8 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
     nodeLockMode,
     lockFoldPct,
     lockBluffPct,
+    activeTreeNode,
+    customVillainRange,
   ]);
 
   // 3. 52-Card Runout Heatmap Solver (Turn from Flop, River from Turn)
@@ -381,6 +501,51 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
       cancelled = true;
     };
   }, [solverTab, canRunout, heroCards, compactBoard, heroIsBtn, effStackBB, potBB, facingBetBB]);
+
+  const handleStepGameTree = (actionIdx: number) => {
+    if (!subgameResult) return;
+    const actType = subgameResult.actionTypes[actionIdx];
+    if (actType === 'fold') return; // terminal node
+
+    const curActorIsBtn = activeTreeNode ? activeTreeNode.actorIsBtn : heroIsBtn;
+    const curPot = activeTreeNode ? activeTreeNode.potBB : potBB;
+    const curFacing = activeTreeNode ? activeTreeNode.facingBetBB : facingBetBB;
+    const curStack = activeTreeNode ? activeTreeNode.effStackBB : effStackBB;
+    const addSize = subgameResult.actionSizesBB[actionIdx] ?? 0;
+
+    // Actor took actionIdx -> Bayes-narrowed actor range becomes the NEXT node's opponent range!
+    const nextOppRange = subgameResult.heroNextRanges[actionIdx];
+    const nextActorRange = subgameResult.villainRangeWeights;
+
+    const isCheck = actType === 'passive' && curFacing === 0;
+    const isCall = actType === 'passive' && curFacing > 0;
+
+    const nextPot = Math.round((curPot + addSize) * 10) / 10;
+    const nextFacing = isCheck || isCall ? 0 : Math.round(Math.max(0, addSize - curFacing) * 10) / 10;
+    const nextStack = Math.max(1, Math.round((curStack - addSize) * 10) / 10);
+
+    const actorName = curActorIsBtn ? 'BTN' : 'BB';
+    const nextNode: TreeNode = {
+      label: `${actorName} ${subgameResult.actionLabels[actionIdx]}`,
+      actorIsBtn: !curActorIsBtn,
+      potBB: nextPot,
+      facingBetBB: nextFacing,
+      effStackBB: nextStack,
+      actorRange: nextActorRange,
+      oppRange: nextOppRange,
+    };
+    setTreePath((prev) => [...prev, nextNode]);
+  };
+
+  const toggleCustomVillainCell = (hc: string) => {
+    setCustomVillainRange((prev) => {
+      const base: Record<string, number> =
+        prev ?? { ...(subgameResult?.villainRangeWeights ?? makeRangePreset('all')) };
+      const cur = base[hc] ?? 0;
+      const nextVal = cur <= 0.05 ? 1 : cur >= 0.9 ? 0.5 : 0;
+      return { ...base, [hc]: nextVal };
+    });
+  };
 
   const assignCard = (card: Card) => {
     if (!activeSlot || usedCards.has(card)) return;
@@ -448,6 +613,14 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
     return subgameResult.matrix[key] ?? null;
   }, [subgameResult, inspectedHandClass, heroHandClass]);
 
+  const activeVillainRangeMap = customVillainRange ?? subgameResult?.villainRangeWeights ?? null;
+  const villainRangePct = useMemo(() => {
+    if (!activeVillainRangeMap) return 100;
+    let total = 0;
+    for (const hc of ALL_HAND_CLASSES) total += activeVillainRangeMap[hc] ?? 0;
+    return Math.round((total / ALL_HAND_CLASSES.length) * 100);
+  }, [activeVillainRangeMap]);
+
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-2.5 sm:px-4 py-3">
       <div className="max-w-6xl mx-auto space-y-3 pb-20 sm:pb-8">
@@ -456,7 +629,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
           <div className="flex items-center gap-2">
             <FlaskConical className="w-4 h-4 text-[#f5c430]" />
             <h1 className="text-sm sm:text-base font-black text-white">
-              Freeform Spot Solver & CFR+ Lab
+              Freeform Spot Solver & CFR+ Game-Tree Lab
             </h1>
           </div>
           <div className="flex items-center gap-1.5">
@@ -764,7 +937,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       ? 'bg-[#f5c430] text-[#13161c]'
                       : 'text-slate-300 hover:text-white'
                   }`}
-                  title={!isPostflop ? 'Deal a flop, turn, or river to run the 13x13 CFR+ solver' : ''}
                 >
                   <Grid3X3 className="w-3.5 h-3.5" /> 13×13 CFR+
                 </button>
@@ -777,7 +949,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       ? 'bg-[#f5c430] text-[#13161c]'
                       : 'text-slate-300 hover:text-white'
                   }`}
-                  title={!canRunout ? 'Available on Flop (Turn map) or Turn (River map)' : ''}
                 >
                   <Flame className="w-3.5 h-3.5" /> Runouts
                 </button>
@@ -799,7 +970,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
               )}
             </div>
 
-            {/* TAB 1: HERO HAND (Deep-CFR + Exploitative) */}
+            {/* TAB 1: HERO HAND */}
             {solverTab === 'hero' && (
               <>
                 {solving ? (
@@ -827,7 +998,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       </p>
                     </div>
 
-                    {/* Metrics */}
                     <div className="grid grid-cols-4 gap-1.5">
                       <div className="rounded-xl bg-[#13161c] border border-white/8 p-2 text-center">
                         <div className="text-[10px] text-slate-400 font-semibold">Equity</div>
@@ -862,7 +1032,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       </div>
                     </div>
 
-                    {/* Actions breakdown */}
                     <div className="space-y-1.5">
                       {activeAnalysis.candidates.map((c) => {
                         const pct = Math.round(c.freq * 100);
@@ -924,9 +1093,160 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
               </>
             )}
 
-            {/* TAB 2: POSTFLOP 13x13 CFR+ RANGE & TRUE NODE-LOCKING */}
+            {/* TAB 2: POSTFLOP 13x13 CFR+ GAME-TREE + NODE-LOCKING + CUSTOM VILLAIN RANGE */}
             {solverTab === 'range' && (
-              <div className="space-y-3">
+              <div className="space-y-2.5">
+                {/* Interactive Game-Tree Breadcrumb & Node Stepper */}
+                <div className="rounded-xl bg-[#13161c] border border-white/10 p-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1 flex-wrap text-[11px]">
+                      <GitBranch className="w-3.5 h-3.5 text-[#f5c430]" />
+                      <button
+                        type="button"
+                        onClick={() => setTreePath([])}
+                        className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                          treePath.length === 0
+                            ? 'bg-[#f5c430] text-[#13161c]'
+                            : 'bg-white/8 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        Root ({heroIsBtn ? 'BTN' : 'BB'})
+                      </button>
+                      {treePath.map((node, idx) => (
+                        <React.Fragment key={idx}>
+                          <ArrowRight className="w-3 h-3 text-slate-500" />
+                          <button
+                            type="button"
+                            onClick={() => setTreePath((prev) => prev.slice(0, idx + 1))}
+                            className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                              idx === treePath.length - 1
+                                ? 'bg-sky-500/30 border border-sky-400/50 text-sky-200'
+                                : 'bg-white/8 text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {node.label}
+                          </button>
+                        </React.Fragment>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setRangeEditorOpen((v) => !v)}
+                        className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                          rangeEditorOpen || customVillainRange
+                            ? 'bg-purple-500/25 border border-purple-400/50 text-purple-200'
+                            : 'bg-white/8 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <Paintbrush className="w-3 h-3" />
+                        Villain Range {customVillainRange ? `(${villainRangePct}%)` : '(Auto)'}
+                      </button>
+                      {treePath.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setTreePath([])}
+                          className="p-1 rounded-lg bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer"
+                          title="Reset to Root"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Step Forward into Opponent Response Matrix */}
+                  {subgameResult && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[10px] font-bold uppercase text-slate-400 mr-1">
+                        Explore Line ({activeTreeNode ? (activeTreeNode.actorIsBtn ? 'BTN' : 'BB') : heroIsBtn ? 'BTN' : 'BB'}):
+                      </span>
+                      {subgameResult.actionLabels.map((lbl, idx) => {
+                        const isFold = subgameResult.actionTypes[idx] === 'fold';
+                        const pct = Math.round(subgameResult.aggregateFreqs[idx] * 100);
+                        return (
+                          <button
+                            key={lbl}
+                            type="button"
+                            disabled={isFold}
+                            onClick={() => handleStepGameTree(idx)}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold text-white transition-transform cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:scale-105`}
+                            style={{
+                              background: `${ACTION_COLOR[subgameResult.actionTypes[idx]]}35`,
+                              border: `1px solid ${ACTION_COLOR[subgameResult.actionTypes[idx]]}`,
+                            }}
+                          >
+                            {lbl} ({pct}%) {!isFold && <ArrowRight className="w-2.5 h-2.5" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Custom Manual Villain Range Painter */}
+                {rangeEditorOpen && (
+                  <div className="rounded-xl bg-[#13161c] border border-purple-400/35 p-2.5 space-y-2 animate-sheet-up">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="text-[11px] font-bold text-purple-200">
+                        Paint Villain Starting Range ({villainRangePct}% of combos · click cells to cycle 100% / 50% / 0%)
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setCustomVillainRange(null)}
+                          className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-slate-200 cursor-pointer"
+                        >
+                          Auto GTO
+                        </button>
+                        {(
+                          [
+                            ['top20', 'Top 20%'],
+                            ['pairs_broadways', 'Pairs+BWay'],
+                            ['capped', 'Capped'],
+                            ['polarized', 'Polarized'],
+                            ['all', '100%'],
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => setCustomVillainRange(makeRangePreset(id))}
+                            className="px-1.5 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/35 text-[10px] font-bold text-purple-100 cursor-pointer"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-13 gap-[2px] select-none">
+                      {RANK_ORDER.map((_, rIdx) =>
+                        RANK_ORDER.map((__, cIdx) => {
+                          const hc = gridHandClass(rIdx, cIdx);
+                          const w = activeVillainRangeMap?.[hc] ?? 0;
+                          return (
+                            <button
+                              key={hc}
+                              type="button"
+                              onClick={() => toggleCustomVillainCell(hc)}
+                              className={`aspect-square rounded-[2px] text-[8px] font-black flex items-center justify-center cursor-pointer transition-colors ${
+                                w >= 0.85
+                                  ? 'bg-purple-500 text-white'
+                                  : w >= 0.25
+                                    ? 'bg-purple-500/45 text-purple-100'
+                                    : 'bg-white/6 text-slate-500'
+                              }`}
+                            >
+                              {hc}
+                            </button>
+                          );
+                        }),
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Node-Locking Controls */}
                 <div className="rounded-xl bg-[#13161c] border border-white/10 p-2.5 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1043,7 +1363,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                         <div className="flex justify-between text-[10px] font-bold text-slate-400 mb-1">
                           <span>Range Equity</span>
                           <span className="text-emerald-300 tabular-nums">
-                            Hero {subgameResult.heroRangeEquityPct}% vs {subgameResult.villainRangeEquityPct}%
+                            Actor {subgameResult.heroRangeEquityPct}% vs {subgameResult.villainRangeEquityPct}%
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-rose-500/45 overflow-hidden">
@@ -1057,7 +1377,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                         <div className="flex justify-between text-[10px] font-bold text-slate-400 mb-1">
                           <span>Nut Share (2P+)</span>
                           <span className="text-amber-300 tabular-nums">
-                            Hero {subgameResult.heroNutSharePct}% vs {subgameResult.villainNutSharePct}%
+                            Actor {subgameResult.heroNutSharePct}% vs {subgameResult.villainNutSharePct}%
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
@@ -1080,33 +1400,20 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       </div>
                     </div>
 
-                    {/* Aggregate Strategy Bar & Legend */}
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold">
-                        {subgameResult.actionLabels.map((lbl, idx) => (
-                          <span key={lbl} className="inline-flex items-center gap-1 text-slate-200 tabular-nums">
-                            <span
-                              className="w-2.5 h-2.5 rounded-sm inline-block"
-                              style={{ background: ACTION_COLOR[subgameResult.actionTypes[idx]] }}
-                            />
-                            {lbl}: {Math.round(subgameResult.aggregateFreqs[idx] * 100)}%
-                          </span>
-                        ))}
-                      </div>
-                      <div className="h-2.5 rounded-full overflow-hidden flex bg-white/10">
-                        {subgameResult.aggregateFreqs.map((f, idx) =>
-                          f > 0.005 ? (
-                            <div
-                              key={idx}
-                              style={{
-                                width: `${f * 100}%`,
-                                background: ACTION_COLOR[subgameResult.actionTypes[idx]],
-                              }}
-                              title={`${subgameResult.actionLabels[idx]}: ${(f * 100).toFixed(1)}%`}
-                            />
-                          ) : null,
-                        )}
-                      </div>
+                    {/* Aggregate Strategy Bar */}
+                    <div className="h-2.5 rounded-full overflow-hidden flex bg-white/10">
+                      {subgameResult.aggregateFreqs.map((f, idx) =>
+                        f > 0.005 ? (
+                          <div
+                            key={idx}
+                            style={{
+                              width: `${f * 100}%`,
+                              background: ACTION_COLOR[subgameResult.actionTypes[idx]],
+                            }}
+                            title={`${subgameResult.actionLabels[idx]}: ${(f * 100).toFixed(1)}%`}
+                          />
+                        ) : null,
+                      )}
                     </div>
 
                     {/* Full 13x13 Postflop CFR+ Matrix */}
@@ -1115,7 +1422,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                         RANK_ORDER.map((__, cIdx) => {
                           const hc = gridHandClass(rIdx, cIdx);
                           const cell = subgameResult.matrix[hc];
-                          const isHero = hc === heroHandClass;
+                          const isHero = hc === heroHandClass && treePath.length % 2 === 0;
                           const isSelected = hc === (inspectedHandClass ?? heroHandClass);
                           const inRange = cell && cell.weight > 0.05;
                           return (
@@ -1272,7 +1579,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       </span>
                     </div>
 
-                    {/* Best 5 / Worst 5 Summary Pills */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/25 p-2">
                         <div className="text-[10px] font-bold uppercase text-emerald-300 mb-1">
@@ -1310,7 +1616,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                       </div>
                     </div>
 
-                    {/* 4x13 Suit × Rank Equity Heatmap */}
                     <div className="space-y-1 bg-[#13161c] p-2 rounded-xl border border-white/10">
                       {[3, 2, 1, 0].map((suit) => (
                         <div key={suit} className="grid grid-cols-13 gap-1">

@@ -4,20 +4,32 @@ import {
   Clock,
   Copy,
   Eye,
+  Loader2,
   LogOut,
   MessageSquare,
   Send,
   Share2,
   Sparkles,
+  Trophy,
   Users,
   Wifi,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import type { GameFormat, HandState, PlayerAction, SeatIndex } from '../engine/types';
+import {
+  fetchEloLeaderboard,
+  joinQuickMatchQueue,
+  leaveQuickMatchQueue,
+  pollQuickMatchQueue,
+  reportEloResult,
+} from '../net/lobbyClient';
+import type { EloEntry } from '../net/lobbyClient';
 import type { RoomSnapshot } from '../net/protocol';
 import { generateRoomCode, HoldemRoomClient } from '../net/roomClient';
 import type { ConnectionStatus } from '../net/roomClient';
+import { OnlineMultiTable } from './OnlineMultiTable';
 import { PokerTable } from './PokerTable';
 
 interface OnlineH2HProps {
@@ -26,6 +38,7 @@ interface OnlineH2HProps {
   displayBB: boolean;
   allInRunoutDrama: boolean;
   initialRoomCode?: string | null;
+  initialMultiCode?: string | null;
   onConnectionChange?: (connected: boolean) => void;
   onHandCompleted?: (hand: HandState, heroSeat: SeatIndex, opponentName: string) => void;
 }
@@ -36,9 +49,13 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
   displayBB,
   allInRunoutDrama,
   initialRoomCode,
+  initialMultiCode,
   onConnectionChange,
   onHandCompleted,
 }) => {
+  const [onlineTab, setOnlineTab] = useState<'h2h' | 'multi'>(
+    initialMultiCode ? 'multi' : 'h2h',
+  );
   const clientRef = useRef<HoldemRoomClient | null>(null);
   const [nameInput, setNameInput] = useState(playerName || 'Player');
   const [joinCode, setJoinCode] = useState(initialRoomCode?.toUpperCase() ?? '');
@@ -46,6 +63,14 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
   const [startingBB, setStartingBB] = useState<50 | 100 | 200>(100);
   const [shotClockSec, setShotClockSec] = useState<0 | 30 | 60>(30);
   const [rabbitHuntEnabled, setRabbitHuntEnabled] = useState(true);
+
+  // Quick Match Queue & ELO Leaderboard state
+  const queueIdRef = useRef<string>(`qm_${Math.random().toString(36).slice(2, 10)}`);
+  const [queuing, setQueuing] = useState(false);
+  const [queueStatus, setQueueStatus] = useState<string>('');
+  const [leaderboard, setLeaderboard] = useState<EloEntry[]>([]);
+  const [waitingInLobby, setWaitingInLobby] = useState(0);
+  const reportedEloHandRef = useRef<number>(0);
 
   const [activeCode, setActiveCode] = useState<string | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>('disconnected');
@@ -100,7 +125,78 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
       const oppName = h.players[snapshot.yourSeat === 0 ? 1 : 0].name;
       onHandCompleted?.({ ...h, deck: [] }, snapshot.yourSeat, oppName);
     }
+    // Report ELO when a decisive match/big pot concludes (only winner's client reports once)
+    if (
+      snapshot.matchWinner !== null &&
+      snapshot.matchWinner === snapshot.yourSeat &&
+      reportedEloHandRef.current !== snapshot.handNumber
+    ) {
+      reportedEloHandRef.current = snapshot.handNumber;
+      const loserSeat = snapshot.yourSeat === 0 ? 1 : 0;
+      const winnerName = h.players[snapshot.yourSeat].name;
+      const loserName = h.players[loserSeat].name;
+      void reportEloResult(winnerName, loserName);
+    }
   }, [snapshot, onHandCompleted]);
+
+  // Fetch ELO Leaderboard when sitting in lobby
+  useEffect(() => {
+    if (activeCode || onlineTab !== 'h2h') return;
+    fetchEloLeaderboard()
+      .then((d) => {
+        setLeaderboard(d.leaderboard);
+        setWaitingInLobby(d.waitingCount);
+      })
+      .catch(() => {});
+  }, [activeCode, onlineTab]);
+
+  // Quick Match polling
+  useEffect(() => {
+    if (!queuing) return;
+    const iv = window.setInterval(async () => {
+      try {
+        const res = await pollQuickMatchQueue(queueIdRef.current);
+        if (res.matched && res.roomCode) {
+          setQueuing(false);
+          setQueueStatus(`Matched vs ${res.opponentName ?? 'Opponent'}!`);
+          connectToRoom(res.roomCode, false);
+        } else if (res.waitingCount !== undefined) {
+          setWaitingInLobby(res.waitingCount);
+        }
+      } catch {
+        // retry next tick
+      }
+    }, 2000);
+    return () => window.clearInterval(iv);
+  }, [queuing]);
+
+  const handleToggleQuickMatch = async () => {
+    if (queuing) {
+      setQueuing(false);
+      setQueueStatus('');
+      await leaveQuickMatchQueue(queueIdRef.current);
+      return;
+    }
+    setQueuing(true);
+    setQueueStatus('Searching for an opponent...');
+    try {
+      const res = await joinQuickMatchQueue(
+        queueIdRef.current,
+        nameInput.trim() || 'Player',
+        startingBB,
+      );
+      if (res.matched && res.roomCode) {
+        setQueuing(false);
+        setQueueStatus(`Matched vs ${res.opponentName ?? 'Opponent'}!`);
+        connectToRoom(res.roomCode, true);
+      } else {
+        setWaitingInLobby(res.waitingCount ?? 1);
+      }
+    } catch {
+      setQueuing(false);
+      setQueueStatus('Matchmaking unavailable right now.');
+    }
+  };
 
   const connectToRoom = (code: string, isCreator: boolean) => {
     const clean = code.trim().toUpperCase();
@@ -179,17 +275,92 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
   if (!activeCode) {
     return (
       <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4">
-        <div className="max-w-lg mx-auto space-y-4 pb-8">
-          <div className="text-center space-y-1">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-xs font-bold text-emerald-300">
-              <Users className="w-3.5 h-3.5" />
-              Real-Time Heads-Up Rooms
+        <div className="max-w-lg mx-auto space-y-4 pb-20 sm:pb-8">
+          {/* Sub-mode switcher: H2H + Quick Match vs 6-Max Home Game */}
+          <div className="flex items-center justify-center">
+            <div className="flex items-center gap-1 bg-[#1c2029] p-1 rounded-xl border border-white/10">
+              <button
+                type="button"
+                onClick={() => setOnlineTab('h2h')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  onlineTab === 'h2h'
+                    ? 'bg-[#f5c430] text-[#13161c]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Heads-Up & Quick Match
+              </button>
+              <button
+                type="button"
+                onClick={() => setOnlineTab('multi')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  onlineTab === 'multi'
+                    ? 'bg-[#f5c430] text-[#13161c]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                6-Max Home Game
+              </button>
             </div>
-            <h1 className="text-xl sm:text-2xl font-black text-white">Play a Friend Online</h1>
-            <p className="text-xs sm:text-sm text-slate-400">
-              Private invite-link rooms with shot clock, Show/Muck, Rabbit Hunt, and server-redacted hole cards.
-            </p>
           </div>
+
+          {onlineTab === 'multi' ? (
+            <OnlineMultiTable
+              playerName={playerName}
+              fourColor={fourColor}
+              displayBB={displayBB}
+              initialMultiCode={initialMultiCode}
+              onConnectionChange={onConnectionChange}
+            />
+          ) : (
+            <>
+              <div className="text-center space-y-1">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-xs font-bold text-emerald-300">
+                  <Users className="w-3.5 h-3.5" />
+                  Real-Time Heads-Up & ELO Matchmaking
+                </div>
+                <h1 className="text-xl sm:text-2xl font-black text-white">Play Online</h1>
+                <p className="text-xs sm:text-sm text-slate-400">
+                  Quick Match queue with persistent ELO ratings, or private rooms with shot clock & Rabbit Hunt.
+                </p>
+              </div>
+
+              {/* Quick Match Queue Card */}
+              <div className="rounded-2xl bg-gradient-to-br from-sky-500/15 to-emerald-500/10 border border-sky-400/35 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Zap className="w-4 h-4 text-[#f5c430]" />
+                    <span className="text-sm font-black text-white">Quick Match Lobby</span>
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-300 tabular-nums">
+                    {waitingInLobby} in queue
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleQuickMatch}
+                  className={`w-full py-2.5 rounded-xl font-black text-sm flex items-center justify-center gap-2 cursor-pointer ${
+                    queuing
+                      ? 'bg-rose-500/25 border border-rose-400/50 text-rose-200'
+                      : 'bg-sky-500 hover:bg-sky-400 text-[#13161c]'
+                  }`}
+                >
+                  {queuing ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" /> Cancel Search ({startingBB}bb)
+                    </>
+                  ) : (
+                    <>
+                      <Zap className="w-4 h-4" /> Find Ranked Match ({startingBB}bb)
+                    </>
+                  )}
+                </button>
+                {queueStatus && (
+                  <div className="text-[11px] text-center text-sky-200 font-semibold">
+                    {queueStatus}
+                  </div>
+                )}
+              </div>
 
           <div className="rounded-2xl bg-[#1c2029] border border-white/10 p-4 space-y-4">
             <div>
@@ -322,6 +493,36 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
               </div>
             )}
           </div>
+
+          {/* Persistent ELO Leaderboard */}
+          {leaderboard.length > 0 && (
+            <div className="rounded-2xl bg-[#1c2029] border border-white/10 p-4 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-[#f5c430]">
+                <Trophy className="w-3.5 h-3.5" /> Global H2H ELO Leaderboard
+              </div>
+              <div className="divide-y divide-white/6">
+                {leaderboard.slice(0, 8).map((row, idx) => (
+                  <div
+                    key={row.name}
+                    className="py-1.5 flex items-center justify-between text-xs"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="w-5 text-slate-400 font-bold tabular-nums">#{idx + 1}</span>
+                      <span className="font-bold text-white">{row.name}</span>
+                    </div>
+                    <div className="flex items-center gap-3 tabular-nums">
+                      <span className="text-slate-400 text-[11px]">
+                        {row.wins}W–{row.losses}L
+                      </span>
+                      <span className="font-black text-emerald-400">{row.elo}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+            </>
+          )}
         </div>
       </div>
     );
