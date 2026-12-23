@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
@@ -8,6 +8,7 @@ import {
   Target,
   XCircle,
 } from 'lucide-react';
+import { createRng } from '../engine/cards';
 import { auditPlayerAction } from '../engine/coach';
 import type { ActionAudit, CoachCandidate } from '../engine/coach';
 import { formatPotChips } from '../engine/game';
@@ -55,6 +56,23 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
   useEffect(() => {
     loadNextSpot(category);
   }, [category, loadNextSpot]);
+
+  const shuffledCandidates = useMemo(() => {
+    if (!spot) return [];
+    const arr = [...spot.analysis.candidates];
+    let seed = 2166136261 >>> 0;
+    for (let i = 0; i < spot.id.length; i++) {
+      seed = Math.imul(seed ^ spot.id.charCodeAt(i), 16777619) >>> 0;
+    }
+    const rng = createRng(seed);
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  }, [spot]);
 
   const handleChoose = (cand: CoachCandidate) => {
     if (!spot || picked) return;
@@ -227,10 +245,10 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
                 ))}
             </div>
 
-            {/* Candidate Choices */}
+            {/* Candidate Choices (randomized order) */}
             <div className="p-4 pt-2 space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {spot.analysis.candidates.map((cand) => {
+                {shuffledCandidates.map((cand) => {
                   const isPicked = picked?.id === cand.id;
                   const revealed = picked !== null;
                   const freqPct = Math.round(cand.freq * 100);
