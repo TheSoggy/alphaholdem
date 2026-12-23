@@ -1,9 +1,9 @@
-const CACHE_NAME = 'alphaholdem-v1';
+const CACHE_NAME = 'alphaholdem-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', './manifest.webmanifest', './icon.svg'])),
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./manifest.webmanifest', './icon.svg'])),
   );
 });
 
@@ -21,8 +21,11 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.pathname.startsWith('/api/')) return;
+
+  // Always bypass HTTP cache on HTML navigations so fresh deploys load immediately
+  const fetchReq = req.mode === 'navigate' ? new Request(req, { cache: 'no-cache' }) : req;
   event.respondWith(
-    fetch(req)
+    fetch(fetchReq)
       .then((res) => {
         if (res.ok && url.origin === self.location.origin) {
           const clone = res.clone();

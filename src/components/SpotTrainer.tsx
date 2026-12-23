@@ -8,7 +8,6 @@ import {
   Target,
   XCircle,
 } from 'lucide-react';
-import { createRng } from '../engine/cards';
 import { auditPlayerAction } from '../engine/coach';
 import type { ActionAudit, CoachCandidate } from '../engine/coach';
 import { formatPotChips } from '../engine/game';
@@ -60,19 +59,14 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
   const shuffledCandidates = useMemo(() => {
     if (!spot) return [];
     const arr = [...spot.analysis.candidates];
-    let seed = 2166136261 >>> 0;
-    for (let i = 0; i < spot.id.length; i++) {
-      seed = Math.imul(seed ^ spot.id.charCodeAt(i), 16777619) >>> 0;
-    }
-    const rng = createRng(seed);
     for (let i = arr.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
+      const j = Math.floor(Math.random() * (i + 1));
       const tmp = arr[i];
       arr[i] = arr[j];
       arr[j] = tmp;
     }
     return arr;
-  }, [spot]);
+  }, [spot?.id]);
 
   const handleChoose = (cand: CoachCandidate) => {
     if (!spot || picked) return;
