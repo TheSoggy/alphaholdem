@@ -215,6 +215,7 @@ def main() -> None:
     parser.add_argument("--arena-pairs", type=int, default=1000)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--warm-start", type=str, default="")
     args = parser.parse_args()
 
     bin_exe = ensure_cpp_binary()
@@ -244,7 +245,13 @@ def main() -> None:
     start_iter = 1
     best_score_mbb = -1e9
 
-    if args.resume and not args.fresh and ckpt_path.exists():
+    if args.warm_start and Path(args.warm_start).exists():
+        ws = torch.load(args.warm_start, map_location=device, weights_only=False)
+        model.load_state_dict(ws["model"])
+        export_quantized_bin(model, best_bin)
+        export_quantized_bin(model, cur_bin)
+        print(f"[warm-start] Initialized weights from {args.warm_start}", flush=True)
+    elif args.resume and not args.fresh and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         if (
             ckpt.get("hidden_dim", args.hidden_dim) == args.hidden_dim

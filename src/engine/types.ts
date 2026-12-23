@@ -131,6 +131,7 @@ export interface SavedHand {
 export interface SessionStats {
   hands: number;
   netBB: number;
+  evAdjustedBB: number;
   vpipHands: number;
   pfrHands: number;
   threeBetOpps: number;
@@ -140,11 +141,21 @@ export interface SessionStats {
   wentToShowdown: number;
   wonAtShowdown: number;
   bbHistory: number[];
+  evHistory: number[];
+  btnHands: number;
+  btnNetBB: number;
+  bbHands: number;
+  bbNetBB: number;
+  srpHands: number;
+  srpNetBB: number;
+  threeBetPotHands: number;
+  threeBetPotNetBB: number;
 }
 
 export const EMPTY_STATS: SessionStats = {
   hands: 0,
   netBB: 0,
+  evAdjustedBB: 0,
   vpipHands: 0,
   pfrHands: 0,
   threeBetOpps: 0,
@@ -154,6 +165,15 @@ export const EMPTY_STATS: SessionStats = {
   wentToShowdown: 0,
   wonAtShowdown: 0,
   bbHistory: [0],
+  evHistory: [0],
+  btnHands: 0,
+  btnNetBB: 0,
+  bbHands: 0,
+  bbNetBB: 0,
+  srpHands: 0,
+  srpNetBB: 0,
+  threeBetPotHands: 0,
+  threeBetPotNetBB: 0,
 };
 
 export const SNG_BLIND_SCHEDULE: readonly [number, number][] = [

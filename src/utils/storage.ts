@@ -1,3 +1,4 @@
+import { computeHandVsHandEquity } from '../engine/equity';
 import { createEmptyOpponentProfile } from '../engine/exploiter';
 import type { OpponentProfile } from '../engine/exploiter';
 import type {
@@ -9,6 +10,8 @@ import type {
   SessionStats,
 } from '../engine/types';
 import { EMPTY_STATS } from '../engine/types';
+
+export type FeltTheme = 'emerald' | 'midnight' | 'slate' | 'high-contrast';
 
 export interface AppSettings {
   fourColor: boolean;
@@ -25,6 +28,7 @@ export interface AppSettings {
   syncKey: string;
   betPresets: [number, number, number];
   showRngPill: boolean;
+  feltTheme: FeltTheme;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -42,6 +46,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   syncKey: '',
   betPresets: [33, 66, 125],
   showRngPill: true,
+  feltTheme: 'emerald',
 };
 
 const SETTINGS_KEY = 'alphaholdem_settings_v2';
@@ -189,11 +194,54 @@ export function updateStatsWithHand(
   const wentToShowdown = hand.result.reason === 'showdown';
   const wonAtShowdown = wentToShowdown && hand.result.winners.includes(heroSeat);
 
+  // Compute All-In Adjusted EV delta (Yellow Line): if all-in occurred before River with both hands known
+  let evDeltaBB = deltaBB;
+  const oppSeat: SeatIndex = heroSeat === 0 ? 1 : 0;
+  const hHole = hand.players[heroSeat].holeCards;
+  const vHole = hand.players[oppSeat].holeCards;
+  if (wentToShowdown && hHole && vHole) {
+    const lastDec = [...hand.actions]
+      .reverse()
+      .find((a) => a.type !== 'post_sb' && a.type !== 'post_bb');
+    const allInStreet = lastDec?.street ?? 'river';
+    const boardLenAtAllIn =
+      allInStreet === 'preflop' ? 0 : allInStreet === 'flop' ? 3 : allInStreet === 'turn' ? 4 : 5;
+    if (boardLenAtAllIn < 5 && (hand.players[0].allIn || hand.players[1].allIn)) {
+      const [eq] = computeHandVsHandEquity(hHole, vHole, hand.board.slice(0, boardLenAtAllIn), 1500);
+      const totalPot = hand.result.payouts[0] + hand.result.payouts[1];
+      const expectedChips = totalPot * eq - hand.players[heroSeat].handBet;
+      evDeltaBB = Math.round((expectedChips / hand.bigBlind) * 100) / 100;
+    }
+  }
+
+  const prevEv = prev.evAdjustedBB ?? prev.netBB;
+  const newEv = Math.round((prevEv + evDeltaBB) * 100) / 100;
   const history = [...prev.bbHistory, newNet].slice(-120);
+  const prevEvHist =
+    Array.isArray(prev.evHistory) && prev.evHistory.length > 0 ? prev.evHistory : [...prev.bbHistory];
+  const evHistory = [...prevEvHist, newEv].slice(-120);
+
+  // Positional & Pot-Type P&L splits
+  const isBtn = heroSeat === hand.buttonSeat;
+  let preRaiseCount = 0;
+  let maxPreBet = hand.bigBlind;
+  for (const a of preDecisions) {
+    if (
+      a.type === 'raise' ||
+      a.type === 'bet' ||
+      (a.type === 'all_in' && a.streetTotal > maxPreBet)
+    ) {
+      preRaiseCount++;
+      if (a.streetTotal > maxPreBet) maxPreBet = a.streetTotal;
+    }
+  }
+  const is3BP = preRaiseCount >= 2;
+  const isSRP = preRaiseCount === 1;
 
   return {
     hands: prev.hands + 1,
     netBB: newNet,
+    evAdjustedBB: newEv,
     vpipHands: prev.vpipHands + (heroVpip ? 1 : 0),
     pfrHands: prev.pfrHands + (heroPfr ? 1 : 0),
     threeBetOpps: prev.threeBetOpps + (threeBetOpp ? 1 : 0),
@@ -203,5 +251,15 @@ export function updateStatsWithHand(
     wentToShowdown: prev.wentToShowdown + (wentToShowdown ? 1 : 0),
     wonAtShowdown: prev.wonAtShowdown + (wonAtShowdown ? 1 : 0),
     bbHistory: history,
+    evHistory,
+    btnHands: (prev.btnHands ?? 0) + (isBtn ? 1 : 0),
+    btnNetBB: Math.round(((prev.btnNetBB ?? 0) + (isBtn ? deltaBB : 0)) * 100) / 100,
+    bbHands: (prev.bbHands ?? 0) + (!isBtn ? 1 : 0),
+    bbNetBB: Math.round(((prev.bbNetBB ?? 0) + (!isBtn ? deltaBB : 0)) * 100) / 100,
+    srpHands: (prev.srpHands ?? 0) + (isSRP ? 1 : 0),
+    srpNetBB: Math.round(((prev.srpNetBB ?? 0) + (isSRP ? deltaBB : 0)) * 100) / 100,
+    threeBetPotHands: (prev.threeBetPotHands ?? 0) + (is3BP ? 1 : 0),
+    threeBetPotNetBB:
+      Math.round(((prev.threeBetPotNetBB ?? 0) + (is3BP ? deltaBB : 0)) * 100) / 100,
   };
 }

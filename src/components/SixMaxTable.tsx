@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Dices, Minus, Plus, RotateCcw, Users } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Brain, ChevronRight, Dices, Minus, Plus, RotateCcw, Users } from 'lucide-react';
 import {
   applyMultiAction,
   chooseMultiwayBotAction,
+  computeMultiwayEquity,
   createMultiHand,
   getMultiwayLegalActions,
   SIX_MAX_AI_ROSTER,
@@ -63,11 +64,78 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
     makeInitialSixMax(playerName, startingBB),
   );
   const [rngRoll, setRngRoll] = useState<number>(() => Math.floor(Math.random() * 100) + 1);
+  const [coachOn, setCoachOn] = useState(false);
+  const [sessionStats, setSessionStats] = useState({ hands: 0, netBB: 0 });
+  const lastCountedHandRef = useRef<number>(0);
+
+  // TV-style All-In Runout reveal for multiway showdowns
+  const [revealCount, setRevealCount] = useState<number>(0);
+  const animatedHandRef = useRef<number>(0);
 
   const hero = hand.players[0];
   const isHeroTurn = !hand.result && hand.toAct === 0;
   const legal = useMemo(() => getMultiwayLegalActions(hand, 0), [hand]);
   const bb = hand.bigBlind;
+
+  // Track 6-Max session P&L
+  useEffect(() => {
+    if (!hand.result || lastCountedHandRef.current === hand.handNumber) return;
+    lastCountedHandRef.current = hand.handNumber;
+    const delta = Math.round(((hand.result.netChips[0] ?? 0) / bb) * 10) / 10;
+    setSessionStats((prev) => ({
+      hands: prev.hands + 1,
+      netBB: Math.round((prev.netBB + delta) * 10) / 10,
+    }));
+  }, [hand.result, hand.handNumber, bb]);
+
+  // Animate TV-style street-by-street runout if showdown had early all-in
+  useEffect(() => {
+    if (!hand.result || hand.result.reason !== 'showdown') {
+      setRevealCount(hand.board.length);
+      return;
+    }
+    if (animatedHandRef.current === hand.handNumber) return;
+    const lastDec = [...hand.actions]
+      .reverse()
+      .find((a) => a.type !== 'post_sb' && a.type !== 'post_bb');
+    const st = lastDec?.street ?? 'river';
+    const startLen = st === 'preflop' ? 0 : st === 'flop' ? 3 : st === 'turn' ? 4 : 5;
+    if (startLen >= 5) {
+      setRevealCount(5);
+      return;
+    }
+    animatedHandRef.current = hand.handNumber;
+    const steps = startLen === 0 ? [0, 3, 4, 5] : startLen === 3 ? [3, 4, 5] : [4, 5];
+    setRevealCount(steps[0]);
+    const timers = steps.slice(1).map((n, idx) =>
+      window.setTimeout(() => setRevealCount(n), (idx + 1) * 750),
+    );
+    return () => timers.forEach(clearTimeout);
+  }, [hand.result, hand.handNumber, hand.actions, hand.board.length]);
+
+  const liveCoach = useMemo(() => {
+    if (!coachOn || !isHeroTurn || !hero.holeCards) return null;
+    const activeOpps = hand.players.filter((x) => !x.folded && x.seat !== 0).length;
+    const eq = computeMultiwayEquity(hero.holeCards, hand.board, activeOpps, 320);
+    const potOdds =
+      legal.callAmount > 0 ? legal.callAmount / Math.max(1, hand.pot + legal.callAmount) : 0;
+    const rec = chooseMultiwayBotAction({
+      ...hand,
+      players: hand.players.map((p) => (p.seat === 0 ? { ...p, persona: 'gto' } : p)),
+    });
+    const recLabel =
+      rec.type === 'bet' || rec.type === 'raise' || rec.type === 'all_in'
+        ? `${rec.type === 'all_in' ? 'All-In' : rec.type === 'bet' ? 'Bet' : 'Raise'} ${formatAmount(rec.amount ?? legal.minRaiseTo, bb, displayBB)}`
+        : rec.type.toUpperCase();
+    return {
+      eqPct: Math.round(eq * 100),
+      potOddsPct: Math.round(potOdds * 100),
+      activeOpps,
+      recLabel,
+    };
+  }, [coachOn, isHeroTurn, hero.holeCards, hand, legal, bb, displayBB]);
+
+  const visibleBoard = hand.board.slice(0, revealCount);
 
   const [betTarget, setBetTarget] = useState<number>(legal.minRaiseTo || bb * 2);
 
@@ -195,22 +263,56 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col justify-between px-2 sm:px-4 py-1.5 max-w-5xl w-full mx-auto">
       {/* Top 6-Max Status Bar */}
-      <div className="flex items-center justify-between gap-2 pb-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
         <div className="flex items-center gap-1.5 text-xs font-bold text-slate-300">
           <Users className="w-3.5 h-3.5 text-[#f5c430]" />
-          <span>6-Max Cash · Hand #{hand.handNumber}</span>
-          <span className="px-1.5 py-0.5 rounded bg-white/8 text-[10px] text-slate-400">
-            5 Distinct AI Personas
+          <span>6-Max Cash · #{hand.handNumber}</span>
+          <span
+            className={`px-2 py-0.5 rounded-md text-[11px] font-black tabular-nums ${
+              sessionStats.netBB >= 0
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : 'bg-rose-500/15 text-rose-300'
+            }`}
+          >
+            {sessionStats.netBB >= 0 ? '+' : ''}
+            {sessionStats.netBB.toFixed(1)}bb ({sessionStats.hands}h)
           </span>
         </div>
-        <button
-          type="button"
-          onClick={handleResetMatch}
-          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1c2029] hover:bg-white/10 border border-white/10 text-[11px] font-bold text-slate-300 cursor-pointer"
-        >
-          <RotateCcw className="w-3 h-3" /> Reset Stacks
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCoachOn((v) => !v)}
+            className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+              coachOn
+                ? 'bg-sky-500/25 border-sky-400/50 text-sky-200'
+                : 'bg-[#1c2029] border-white/10 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Brain className="w-3 h-3" /> Live Coach
+          </button>
+          <button
+            type="button"
+            onClick={handleResetMatch}
+            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1c2029] hover:bg-white/10 border border-white/10 text-[11px] font-bold text-slate-300 cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" /> Reset
+          </button>
+        </div>
       </div>
+
+      {/* Live Multiway Coach Banner */}
+      {liveCoach && (
+        <div className="mb-1 px-3 py-1.5 rounded-xl bg-sky-500/15 border border-sky-400/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-bold text-sky-200 flex items-center gap-1.5">
+            <Brain className="w-3.5 h-3.5 text-sky-300" />
+            6-Max Coach: <strong className="text-[#f5c430]">{liveCoach.recLabel}</strong>
+          </span>
+          <span className="text-slate-200 tabular-nums">
+            {liveCoach.activeOpps + 1}-way Equity: <strong className="text-emerald-300">{liveCoach.eqPct}%</strong>
+            {liveCoach.potOddsPct > 0 ? ` · Pot Odds: ${liveCoach.potOddsPct}%` : ''}
+          </span>
+        </div>
+      )}
 
       {/* Oval 6-Max Felt */}
       <div className="flex-1 min-h-0 flex flex-col justify-between felt-oval rounded-[36px] border border-white/12 p-2.5 sm:p-4 relative overflow-hidden">
@@ -291,10 +393,10 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
 
           <div className="flex items-center justify-center gap-1.5 sm:gap-2">
             {[0, 1, 2, 3, 4].map((idx) =>
-              hand.board[idx] !== undefined ? (
+              visibleBoard[idx] !== undefined ? (
                 <PlayingCard
                   key={idx}
-                  card={hand.board[idx]}
+                  card={visibleBoard[idx]}
                   size="board"
                   fourColor={fourColor}
                   noAnimate
@@ -305,8 +407,8 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
             )}
           </div>
 
-          {hand.result && (
-            <div className="px-3.5 py-1.5 rounded-full bg-black/60 border border-emerald-400/45 text-xs font-bold text-emerald-200 text-center">
+          {hand.result && revealCount >= hand.board.length && (
+            <div className="px-3.5 py-1.5 rounded-full bg-black/60 border border-emerald-400/45 text-xs font-bold text-emerald-200 text-center animate-pot-pop">
               {hand.result.summary}
             </div>
           )}

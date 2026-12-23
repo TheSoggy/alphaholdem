@@ -2,11 +2,18 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronRight,
+  Clock,
+  Coffee,
   Copy,
+  Eye,
   LogOut,
+  MessageSquare,
+  PlusCircle,
+  Send,
   Users,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { getMultiwayLegalActions } from '../engine/multiway';
 import { roundChips } from '../engine/game';
@@ -39,6 +46,25 @@ export const OnlineMultiTable: React.FC<OnlineMultiTableProps> = ({
   const [connected, setConnected] = useState(false);
   const [snap, setSnap] = useState<MultiRoomSnapshot | null>(null);
   const [copied, setCopied] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatInput, setChatInput] = useState('');
+  const [clockSec, setClockSec] = useState<number | null>(null);
+
+  // Live 30s Shot Clock countdown + timeout trigger
+  useEffect(() => {
+    if (!snap?.turnDeadlineMs || snap.hand?.result) {
+      setClockSec(null);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((snap.turnDeadlineMs! - Date.now()) / 1000));
+      setClockSec(rem);
+      if (rem <= 0) clientRef.current?.checkTimeout();
+    };
+    tick();
+    const iv = window.setInterval(tick, 500);
+    return () => window.clearInterval(iv);
+  }, [snap?.turnDeadlineMs, snap?.hand?.result]);
 
   useEffect(() => {
     const client = new MultiRoomClient();
@@ -204,14 +230,56 @@ export const OnlineMultiTable: React.FC<OnlineMultiTableProps> = ({
             ({snap?.seats.length ?? 1}/6 seated)
           </span>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {clockSec !== null && (
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-black tabular-nums ${
+                clockSec <= 7
+                  ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                  : 'bg-white/8 text-amber-300'
+              }`}
+            >
+              <Clock className="w-3 h-3" /> {clockSec}s
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => clientRef.current?.rebuy()}
+            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-xs font-bold text-emerald-200 cursor-pointer"
+            title="Top up stack to starting BB between hands"
+          >
+            <PlusCircle className="w-3.5 h-3.5" /> Rebuy
+          </button>
+          <button
+            type="button"
+            onClick={() => clientRef.current?.toggleSitOut()}
+            className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+              snap?.yourSittingOut
+                ? 'bg-amber-500/25 border border-amber-400/45 text-amber-200'
+                : 'bg-white/8 hover:bg-white/15 text-slate-200'
+            }`}
+          >
+            <Coffee className="w-3.5 h-3.5" /> {snap?.yourSittingOut ? 'Sit Back In' : 'Sit Out'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setChatOpen((v) => !v)}
+            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-bold text-slate-200 cursor-pointer"
+          >
+            <MessageSquare className="w-3.5 h-3.5" /> Chat
+            {(snap?.chat.length ?? 0) > 0 && (
+              <span className="text-[10px] px-1 rounded bg-sky-500/30 text-sky-200">
+                {snap!.chat.length}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={copyInvite}
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-xs font-bold text-slate-200 cursor-pointer"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? 'Invite Copied' : 'Invite Friends'}
+            {copied ? 'Copied' : 'Invite'}
           </button>
           <button
             type="button"
@@ -222,6 +290,54 @@ export const OnlineMultiTable: React.FC<OnlineMultiTableProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline Table Chat Drawer */}
+      {chatOpen && (
+        <div className="rounded-xl bg-[#1c2029] border border-white/12 p-2.5 space-y-2">
+          <div className="flex items-center justify-between text-xs font-bold text-slate-300">
+            <span>Table Chat</span>
+            <button type="button" onClick={() => setChatOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="max-h-28 overflow-y-auto space-y-1 text-xs">
+            {(snap?.chat ?? []).length === 0 ? (
+              <div className="text-slate-500 italic">No messages yet.</div>
+            ) : (
+              snap!.chat.map((m) => (
+                <div key={m.id}>
+                  <strong className="text-[#f5c430]">{m.sender}:</strong>{' '}
+                  <span className="text-slate-200">{m.text}</span>
+                </div>
+              ))
+            )}
+          </div>
+          <form
+            className="flex gap-1.5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!chatInput.trim()) return;
+              clientRef.current?.sendChat(chatInput.trim());
+              setChatInput('');
+            }}
+          >
+            <input
+              type="text"
+              maxLength={140}
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder="Say something..."
+              className="flex-1 px-2.5 py-1 rounded-lg bg-[#13161c] border border-white/10 text-xs text-white focus:outline-none focus:border-[#f5c430]"
+            />
+            <button
+              type="submit"
+              className="px-2.5 py-1 rounded-lg bg-[#f5c430] text-[#13161c] font-bold text-xs cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        </div>
+      )}
 
       {!hand ? (
         <div className="flex-1 rounded-3xl bg-[#1c2029] border border-white/10 flex flex-col items-center justify-center p-8 text-center gap-3">
@@ -353,13 +469,26 @@ export const OnlineMultiTable: React.FC<OnlineMultiTableProps> = ({
           {/* Controls */}
           <div className="max-w-xl mx-auto w-full">
             {hand.result ? (
-              <button
-                type="button"
-                onClick={() => clientRef.current?.nextHand()}
-                className="w-full py-2.5 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-sm flex items-center justify-center gap-1 cursor-pointer"
-              >
-                Deal Next Hand <ChevronRight className="w-4 h-4" />
-              </button>
+              <div className="flex gap-2">
+                {hand.result.reason === 'fold' &&
+                  yourIdx !== null &&
+                  !snap?.shownSeats.includes(yourIdx) && (
+                    <button
+                      type="button"
+                      onClick={() => clientRef.current?.showHand()}
+                      className="px-3 py-2.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 font-bold text-xs flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Eye className="w-3.5 h-3.5" /> Show Hand
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => clientRef.current?.nextHand()}
+                  className="flex-1 py-2.5 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-sm flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  Deal Next Hand <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
             ) : legal && isYourTurn ? (
               <div className="space-y-1.5">
                 {(legal.canBet || legal.canRaise) && (

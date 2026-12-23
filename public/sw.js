@@ -1,4 +1,4 @@
-const CACHE_NAME = 'alphaholdem-v4';
+const CACHE_NAME = 'alphaholdem-v5';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

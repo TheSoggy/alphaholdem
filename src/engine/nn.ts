@@ -248,6 +248,13 @@ export function registerLoadedModel(model: AlphaHoldemModel): void {
   MODEL_REGISTRY[model.tag] = model;
 }
 
+export function preferredModelTag(effectiveBB: number): ModelTag {
+  if (effectiveBB <= 36) return '25bb';
+  if (effectiveBB <= 72) return '50bb';
+  if (effectiveBB <= 145) return '100bb';
+  return '200bb';
+}
+
 export function getLoadedModel(effectiveBB: number): AlphaHoldemModel | null {
   const order: ModelTag[] =
     effectiveBB <= 36
@@ -267,7 +274,13 @@ export function getLoadedModelTags(): ModelTag[] {
   return ALL_MODEL_TAGS.filter((t) => MODEL_REGISTRY[t] !== null);
 }
 
-export async function ensureModelsLoaded(baseUrl = './models'): Promise<ModelTag[]> {
+let cachedModelBaseUrl = './models';
+
+export async function ensureModelsLoaded(
+  baseUrl = './models',
+  tags: readonly ModelTag[] = ['100bb'],
+): Promise<ModelTag[]> {
+  cachedModelBaseUrl = baseUrl.replace(/\/$/, '');
   if (typeof fetch === 'undefined') return getLoadedModelTags();
 
   const loadOne = async (tag: ModelTag): Promise<AlphaHoldemModel | null> => {
@@ -275,8 +288,7 @@ export async function ensureModelsLoaded(baseUrl = './models'): Promise<ModelTag
     if (LOADING_PROMISES[tag]) return LOADING_PROMISES[tag]!;
     LOADING_PROMISES[tag] = (async () => {
       try {
-        const cleanBase = baseUrl.replace(/\/$/, '');
-        const res = await fetch(`${cleanBase}/holdem_${tag}.bin`);
+        const res = await fetch(`${cachedModelBaseUrl}/holdem_${tag}.bin`);
         if (!res.ok) return null;
         const buf = await res.arrayBuffer();
         const model = loadModelFromBuffer(buf, tag);
@@ -289,6 +301,12 @@ export async function ensureModelsLoaded(baseUrl = './models'): Promise<ModelTag
     return LOADING_PROMISES[tag]!;
   };
 
-  await Promise.all(ALL_MODEL_TAGS.map((t) => loadOne(t)));
+  await Promise.all(tags.map((t) => loadOne(t)));
   return getLoadedModelTags();
+}
+
+export async function ensureModelForDepth(effectiveBB: number): Promise<void> {
+  const tag = preferredModelTag(effectiveBB);
+  if (MODEL_REGISTRY[tag]) return;
+  await ensureModelsLoaded(cachedModelBaseUrl, [tag]);
 }

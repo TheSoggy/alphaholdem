@@ -338,6 +338,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Table Felt Theme */}
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+              Table Felt Theme
+            </div>
+            <div className="grid grid-cols-4 gap-1.5 bg-[#13161c] p-1 rounded-xl border border-white/10">
+              {(
+                [
+                  { id: 'emerald', label: 'Emerald', swatch: '#1d4a3a' },
+                  { id: 'midnight', label: 'Midnight', swatch: '#1b365d' },
+                  { id: 'slate', label: 'Matte', swatch: '#29303d' },
+                  { id: 'high-contrast', label: 'Hi-Con', swatch: '#090c12' },
+                ] as const
+              ).map((th) => (
+                <button
+                  key={th.id}
+                  type="button"
+                  onClick={() => setDraft({ ...draft, feltTheme: th.id })}
+                  className={`py-1.5 px-1 rounded-lg text-[11px] font-bold flex flex-col items-center gap-1 cursor-pointer ${
+                    draft.feltTheme === th.id
+                      ? 'bg-[#f5c430] text-[#13161c]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <span
+                    className="w-4 h-4 rounded-full border border-white/30"
+                    style={{ background: th.swatch }}
+                  />
+                  {th.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Custom Postflop Bet-Sizing Presets */}
           <div>
             <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">

@@ -1,10 +1,12 @@
 /**
- * Cloudflare Durable Object for 2-6 Player Private Online Home Games (PokerNow-style + GTO Audit).
+ * Cloudflare Durable Object for 2-6 Player Private Online Home Games (PokerNow-style).
+ * Full parity with H2H: Shot Clock, Table Chat, Rebuy/Top-Up, Sit Out/Back, Show Hand, Server-Redacted Cards.
  */
 
 import {
   applyMultiAction,
   createMultiHand,
+  getMultiwayLegalActions,
 } from '../../src/engine/multiway';
 import type { MultiHandState } from '../../src/engine/multiway';
 import type { PlayerAction } from '../../src/engine/types';
@@ -15,6 +17,7 @@ interface MultiSeatInfo {
   token: string;
   stack: number;
   connected: boolean;
+  sittingOut: boolean;
 }
 
 interface MultiClientMeta {
@@ -26,8 +29,12 @@ interface MultiClientMeta {
 export interface MultiRoomSnapshot {
   roomCode: string;
   startingBB: number;
+  shotClockSec: number;
+  turnDeadlineMs: number | null;
+  shownSeats: number[];
   yourSeat: number | null;
-  seats: { seat: number; name: string; stack: number; connected: boolean }[];
+  yourSittingOut: boolean;
+  seats: { seat: number; name: string; stack: number; connected: boolean; sittingOut: boolean }[];
   hand: Omit<MultiHandState, 'deck'> | null;
   chat: { id: number; sender: string; text: string; ts: number }[];
 }
@@ -36,6 +43,9 @@ export class MultiRoom implements DurableObject {
   private sockets = new Map<WebSocket, MultiClientMeta>();
   private roomCode = 'HOME';
   private startingBB = 100;
+  private shotClockSec = 30;
+  private turnDeadlineMs: number | null = null;
+  private shownSeats: Set<number> = new Set();
   private seats: (MultiSeatInfo | null)[] = [null, null, null, null, null, null];
   private hand: MultiHandState | null = null;
   private handNumber = 0;
@@ -81,6 +91,22 @@ export class MultiRoom implements DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  private refreshClock(): void {
+    if (!this.hand || this.hand.result || this.hand.toAct === null || this.shotClockSec <= 0) {
+      this.turnDeadlineMs = null;
+    } else {
+      this.turnDeadlineMs = Date.now() + this.shotClockSec * 1000;
+    }
+  }
+
+  private syncStacksFromHand(): void {
+    if (!this.hand?.result) return;
+    for (const p of this.hand.players) {
+      const seatObj = this.seats.find((s) => s && s.name === p.name);
+      if (seatObj) seatObj.stack = p.stack;
+    }
+  }
+
   private handleMessage(ws: WebSocket, msg: Record<string, unknown>): void {
     const meta = this.sockets.get(ws);
     if (!meta) return;
@@ -93,7 +119,6 @@ export class MultiRoom implements DurableObject {
         this.startingBB = reqBB;
       }
 
-      // Reclaim seat by token or disconnected name
       let seatIdx = this.seats.findIndex((s) => s && s.token === token);
       if (seatIdx === -1) {
         seatIdx = this.seats.findIndex(
@@ -112,6 +137,7 @@ export class MultiRoom implements DurableObject {
             token,
             stack: this.startingBB * 2,
             connected: true,
+            sittingOut: false,
           };
         }
       }
@@ -126,9 +152,8 @@ export class MultiRoom implements DurableObject {
       meta.token = token;
       meta.name = name;
 
-      // Auto-deal when 2nd player joins and no hand yet
-      const seatedCount = this.seats.filter((s) => s !== null).length;
-      if (seatedCount >= 2 && !this.hand) {
+      const activeCount = this.seats.filter((s) => s !== null && !s.sittingOut).length;
+      if (activeCount >= 2 && !this.hand) {
         this.dealNewHand();
       }
       this.broadcast();
@@ -136,16 +161,24 @@ export class MultiRoom implements DurableObject {
     }
 
     if (msg.type === 'action' && meta.seat !== null && this.hand && !this.hand.result) {
-      const activeIndex = this.hand.players.findIndex((p) => p.name === this.seats[meta.seat!]?.name);
+      const activeIndex = this.hand.players.findIndex(
+        (p) => p.name === this.seats[meta.seat!]?.name,
+      );
       if (activeIndex !== -1 && this.hand.toAct === activeIndex) {
         this.hand = applyMultiAction(this.hand, msg.action as PlayerAction);
-        if (this.hand.result) {
-          // Sync updated stacks back to table seats
-          for (const p of this.hand.players) {
-            const seatObj = this.seats.find((s) => s && s.name === p.name);
-            if (seatObj) seatObj.stack = p.stack;
-          }
-        }
+        this.syncStacksFromHand();
+        this.refreshClock();
+        this.broadcast();
+      }
+      return;
+    }
+
+    if (msg.type === 'check_timeout' && this.hand && !this.hand.result && this.turnDeadlineMs) {
+      if (Date.now() >= this.turnDeadlineMs && this.hand.toAct !== null) {
+        const leg = getMultiwayLegalActions(this.hand, this.hand.toAct);
+        this.hand = applyMultiAction(this.hand, { type: leg.canCheck ? 'check' : 'fold' });
+        this.syncStacksFromHand();
+        this.refreshClock();
         this.broadcast();
       }
       return;
@@ -154,6 +187,30 @@ export class MultiRoom implements DurableObject {
     if (msg.type === 'next_hand' && meta.seat !== null) {
       if (!this.hand || this.hand.result) {
         this.dealNewHand();
+        this.broadcast();
+      }
+      return;
+    }
+
+    if (msg.type === 'rebuy' && meta.seat !== null && this.seats[meta.seat]) {
+      const target = this.startingBB * 2;
+      if (!this.hand || this.hand.result) {
+        this.seats[meta.seat]!.stack = Math.max(this.seats[meta.seat]!.stack, target);
+        this.broadcast();
+      }
+      return;
+    }
+
+    if (msg.type === 'toggle_sitout' && meta.seat !== null && this.seats[meta.seat]) {
+      this.seats[meta.seat]!.sittingOut = !this.seats[meta.seat]!.sittingOut;
+      this.broadcast();
+      return;
+    }
+
+    if (msg.type === 'show_hand' && meta.seat !== null && this.hand?.result) {
+      const idx = this.hand.players.findIndex((p) => p.name === this.seats[meta.seat!]?.name);
+      if (idx !== -1) {
+        this.shownSeats.add(idx);
         this.broadcast();
       }
       return;
@@ -179,14 +236,21 @@ export class MultiRoom implements DurableObject {
   }
 
   private dealNewHand(): void {
-    const activeSeats = this.seats.filter((s): s is MultiSeatInfo => s !== null);
-    if (activeSeats.length < 2) return;
+    const activeSeats = this.seats.filter(
+      (s): s is MultiSeatInfo => s !== null && !s.sittingOut,
+    );
+    if (activeSeats.length < 2) {
+      this.hand = null;
+      this.turnDeadlineMs = null;
+      return;
+    }
     const defaultStack = this.startingBB * 2;
     for (const s of activeSeats) {
       if (s.stack <= 4) s.stack = defaultStack;
     }
     this.handNumber += 1;
     this.buttonSeat = (this.buttonSeat + 1) % activeSeats.length;
+    this.shownSeats.clear();
     this.hand = createMultiHand({
       handNumber: this.handNumber,
       smallBlind: 1,
@@ -198,6 +262,7 @@ export class MultiRoom implements DurableObject {
         stack: s.stack,
       })),
     });
+    this.refreshClock();
   }
 
   private broadcast(): void {
@@ -227,6 +292,7 @@ export class MultiRoom implements DurableObject {
               ...p,
               holeCards:
                 idx === yourPlayerIdx ||
+                this.shownSeats.has(idx) ||
                 (this.hand!.result?.reason === 'showdown' && !p.folded)
                   ? p.holeCards
                   : null,
@@ -237,7 +303,11 @@ export class MultiRoom implements DurableObject {
       const snap: MultiRoomSnapshot = {
         roomCode: this.roomCode,
         startingBB: this.startingBB,
+        shotClockSec: this.shotClockSec,
+        turnDeadlineMs: this.turnDeadlineMs,
+        shownSeats: Array.from(this.shownSeats),
         yourSeat: yourPlayerIdx >= 0 ? yourPlayerIdx : null,
+        yourSittingOut: Boolean(meta.seat !== null && this.seats[meta.seat]?.sittingOut),
         seats: this.seats
           .filter((s): s is MultiSeatInfo => s !== null)
           .map((s) => ({
@@ -245,6 +315,7 @@ export class MultiRoom implements DurableObject {
             name: s.name,
             stack: s.stack,
             connected: s.connected,
+            sittingOut: s.sittingOut,
           })),
         hand: sanitizedHand,
         chat: this.chat,

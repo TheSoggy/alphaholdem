@@ -4,7 +4,7 @@
  */
 
 import type { Card } from './cards';
-import { ALL_HAND_CLASSES, createRng, expandHandClass, handClassOf } from './cards';
+import { ALL_HAND_CLASSES, createRng, expandHandClass, handClassOf, suitOf } from './cards';
 import { analyzeHandContext } from './equity';
 import { evaluateCardsFast } from './evaluator';
 import { closestStackDepth, getSpotMatrix } from './ranges';
@@ -34,6 +34,16 @@ export interface SubgameSolveRequest {
   customVillainRange?: Record<string, number>;
 }
 
+export interface ComboCellSolution {
+  cards: [Card, Card];
+  weight: number;
+  suitTag: string;
+  probs: number[];
+  evBB: number;
+  equityPct: number;
+  bucket: HandBucket;
+}
+
 export interface RangeCellSolution {
   handClass: string;
   weight: number; // total combo weight in hero's range
@@ -42,6 +52,8 @@ export interface RangeCellSolution {
   evBB: number;
   equityPct: number;
   bucket: HandBucket;
+  /** Suit-distinct combo breakdown (e.g., Flush Draw vs Backdoor FD vs No FD / Flush Blocker) */
+  combos: ComboCellSolution[];
 }
 
 export type HandBucket =
@@ -95,7 +107,29 @@ interface RangeCombo {
   cards: [Card, Card];
   weight: number;
   bucket: HandBucket;
+  suitTag: string;
   isBluffCandidate: boolean;
+}
+
+function classifySuitTag(hole: [Card, Card], board: Card[]): string {
+  const boardSuitCounts = [0, 0, 0, 0];
+  for (const b of board) boardSuitCounts[suitOf(b)]++;
+  const s0 = suitOf(hole[0]);
+  const s1 = suitOf(hole[1]);
+  if (s0 === s1) {
+    const cnt = boardSuitCounts[s0];
+    if (cnt >= 3) return 'Flush';
+    if (cnt === 2 && board.length < 5) return 'Flush Draw';
+    if (cnt === 1 && board.length === 3) return 'Backdoor FD';
+    return 'No FD';
+  }
+  const maxBoardSuit = Math.max(...boardSuitCounts);
+  if (maxBoardSuit >= 2) {
+    const flushSuit = boardSuitCounts.indexOf(maxBoardSuit);
+    if (s0 === flushSuit || s1 === flushSuit) return 'Flush Blocker';
+    return 'No Blocker';
+  }
+  return 'Rainbow';
 }
 
 function classifyBucket(hole: [Card, Card], board: Card[]): HandBucket {
@@ -113,12 +147,16 @@ function buildRepresentativeRange(
   weightsMap: Record<string, number>,
   board: Card[],
   heroCards?: [Card, Card],
+  expandSuitBuckets = false,
 ): RangeCombo[] {
   const deadBoard = new Uint8Array(52);
   for (const b of board) deadBoard[b] = 1;
 
   const list: RangeCombo[] = [];
   const heroClass = heroCards ? handClassOf(heroCards[0], heroCards[1]) : null;
+  const heroPairKey = heroCards
+    ? `${Math.min(heroCards[0], heroCards[1])}_${Math.max(heroCards[0], heroCards[1])}`
+    : null;
 
   for (const hc of ALL_HAND_CLASSES) {
     const baseW = weightsMap[hc] ?? 0;
@@ -128,20 +166,46 @@ function buildRepresentativeRange(
     );
     if (unblocked.length === 0) continue;
 
-    // Pick exact hero combo if this is hero's hand class, otherwise a representative unblocked combo
-    const rep =
-      heroCards && hc === heroClass
-        ? heroCards
-        : unblocked[0];
-    const bucket = classifyBucket(rep, board);
-    const totalWeight = Math.max(0.05, baseW) * unblocked.length;
-    list.push({
-      handClass: hc,
-      cards: rep,
-      weight: totalWeight,
-      bucket,
-      isBluffCandidate: bucket === 'Air' || bucket === 'Draws',
-    });
+    if (!expandSuitBuckets) {
+      const rep = heroCards && hc === heroClass ? heroCards : unblocked[0];
+      const bucket = classifyBucket(rep, board);
+      list.push({
+        handClass: hc,
+        cards: rep,
+        weight: Math.max(0.05, baseW) * unblocked.length,
+        bucket,
+        suitTag: classifySuitTag(rep, board),
+        isBluffCandidate: bucket === 'Air' || bucket === 'Draws',
+      });
+      continue;
+    }
+
+    const groups = new Map<string, [Card, Card][]>();
+    for (const pair of unblocked) {
+      const tag = classifySuitTag(pair, board);
+      const arr = groups.get(tag) ?? [];
+      arr.push(pair);
+      groups.set(tag, arr);
+    }
+
+    for (const [suitTag, pairs] of groups) {
+      const exactMatch =
+        heroCards && hc === heroClass
+          ? pairs.find(
+              ([a, b]) => `${Math.min(a, b)}_${Math.max(a, b)}` === heroPairKey,
+            )
+          : undefined;
+      const rep = exactMatch ?? pairs[0];
+      const bucket = classifyBucket(rep, board);
+      list.push({
+        handClass: hc,
+        cards: rep,
+        weight: Math.max(0.05, baseW) * pairs.length,
+        bucket,
+        suitTag,
+        isBluffCandidate: bucket === 'Air' || bucket === 'Draws',
+      });
+    }
   }
   return list;
 }
@@ -326,8 +390,8 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
   const heroWeights = req.customHeroRange ?? defaults.heroWeights;
   const villainWeights = req.customVillainRange ?? defaults.villainWeights;
 
-  const heroCombos = buildRepresentativeRange(heroWeights, board, heroCards);
-  const vilCombos = buildRepresentativeRange(villainWeights, board);
+  const heroCombos = buildRepresentativeRange(heroWeights, board, heroCards, true);
+  const vilCombos = buildRepresentativeRange(villainWeights, board, undefined, false);
   const H = heroCombos.length;
   const V = vilCombos.length;
 
@@ -643,9 +707,23 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
   }
 
   const heroClass = handClassOf(heroCards[0], heroCards[1]);
+  const heroPairKey = `${Math.min(heroCards[0], heroCards[1])}_${Math.max(heroCards[0], heroCards[1])}`;
   let heroProbs = new Array<number>(numHeroActs).fill(0);
   let heroEvsBB = new Array<number>(numHeroActs).fill(0);
   let heroEquityPct = 50;
+  let matchedExactHero = false;
+
+  // Group suit-distinct combo rows back into 13x13 hand classes while preserving full combo breakdowns!
+  const classAcc = new Map<
+    string,
+    {
+      totalWeight: number;
+      probsSum: number[];
+      evSum: number;
+      eqSum: number;
+      combos: ComboCellSolution[];
+    }
+  >();
 
   for (let i = 0; i < H; i++) {
     const actOff = i * numHeroActs;
@@ -660,26 +738,60 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
     }
 
     const combo = heroCombos[i];
-    const cell: RangeCellSolution = {
-      handClass: combo.handClass,
+    const comboSol: ComboCellSolution = {
+      cards: combo.cards,
       weight: combo.weight,
+      suitTag: combo.suitTag,
       probs,
       evBB: Math.round(ev * 100) / 100,
       equityPct: Math.round(hEq[i] * 1000) / 10,
       bucket: combo.bucket,
     };
-    matrix[combo.handClass] = cell;
+
+    const existing = classAcc.get(combo.handClass) ?? {
+      totalWeight: 0,
+      probsSum: new Array<number>(numHeroActs).fill(0),
+      evSum: 0,
+      eqSum: 0,
+      combos: [],
+    };
+    existing.totalWeight += combo.weight;
+    for (let a = 0; a < numHeroActs; a++) existing.probsSum[a] += combo.weight * probs[a];
+    existing.evSum += combo.weight * ev;
+    existing.eqSum += combo.weight * hEq[i];
+    existing.combos.push(comboSol);
+    classAcc.set(combo.handClass, existing);
 
     const bEntry = bucketAcc.get(combo.bucket)!;
     bEntry.w += hW[i];
     bEntry.evSum += hW[i] * ev;
     for (let a = 0; a < numHeroActs; a++) bEntry.freqs[a] += hW[i] * probs[a];
 
-    if (combo.handClass === heroClass) {
+    const cKey = `${Math.min(combo.cards[0], combo.cards[1])}_${Math.max(combo.cards[0], combo.cards[1])}`;
+    if (cKey === heroPairKey || (!matchedExactHero && combo.handClass === heroClass)) {
+      if (cKey === heroPairKey) matchedExactHero = true;
       heroProbs = probs;
-      heroEvsBB = Array.from({ length: numHeroActs }, (_, a) => Math.round(hLastQ[actOff + a] * 100) / 100);
+      heroEvsBB = Array.from(
+        { length: numHeroActs },
+        (_, a) => Math.round(hLastQ[actOff + a] * 100) / 100,
+      );
       heroEquityPct = Math.round(hEq[i] * 1000) / 10;
     }
+  }
+
+  for (const [hc, acc] of classAcc) {
+    const w = acc.totalWeight || 1;
+    // Sort combo breakdown strongest/highest equity first
+    acc.combos.sort((a, b) => b.equityPct - a.equityPct);
+    matrix[hc] = {
+      handClass: hc,
+      weight: acc.totalWeight,
+      probs: acc.probsSum.map((p) => p / w),
+      evBB: Math.round((acc.evSum / w) * 100) / 100,
+      equityPct: Math.round((acc.eqSum / w) * 1000) / 10,
+      bucket: acc.combos[0].bucket,
+      combos: acc.combos,
+    };
   }
 
   const buckets: BucketBreakdown[] = allBuckets

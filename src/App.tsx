@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import type { CoachAnalysis, CoachMode } from './engine/coach';
 import {
   createEmptyOpponentProfile,
@@ -18,17 +19,8 @@ import type {
   TableConfig,
 } from './engine/types';
 import { EMPTY_STATS } from './engine/types';
-import { CoachDrawer } from './components/CoachDrawer';
-import { HandReviewModal } from './components/HandReviewModal';
-import { OnlineH2H } from './components/OnlineH2H';
 import { PokerTable } from './components/PokerTable';
-import { PreflopCharts } from './components/PreflopCharts';
-import { SettingsModal } from './components/SettingsModal';
-import { SixMaxTable } from './components/SixMaxTable';
-import { SpotLab } from './components/SpotLab';
 import type { SpotLabPreset } from './components/SpotLab';
-import { SpotTrainer } from './components/SpotTrainer';
-import { StatsModal } from './components/StatsModal';
 import { MobileBottomNav, TopBar } from './components/TopBar';
 import type { AppMode } from './components/TopBar';
 import { isValidSyncKey, normalizeSyncKey, pullCloudSync, pushCloudSync } from './net/syncClient';
@@ -47,6 +39,42 @@ import {
 } from './utils/storage';
 import type { AppSettings } from './utils/storage';
 import { engineClient } from './worker/engineClient';
+
+// Code-split heavy non-default views & modals so initial mobile startup bundle stays ultra-light!
+const CoachDrawer = lazy(() =>
+  import('./components/CoachDrawer').then((m) => ({ default: m.CoachDrawer })),
+);
+const HandReviewModal = lazy(() =>
+  import('./components/HandReviewModal').then((m) => ({ default: m.HandReviewModal })),
+);
+const OnlineH2H = lazy(() =>
+  import('./components/OnlineH2H').then((m) => ({ default: m.OnlineH2H })),
+);
+const PreflopCharts = lazy(() =>
+  import('./components/PreflopCharts').then((m) => ({ default: m.PreflopCharts })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const SixMaxTable = lazy(() =>
+  import('./components/SixMaxTable').then((m) => ({ default: m.SixMaxTable })),
+);
+const SpotLab = lazy(() =>
+  import('./components/SpotLab').then((m) => ({ default: m.SpotLab })),
+);
+const SpotTrainer = lazy(() =>
+  import('./components/SpotTrainer').then((m) => ({ default: m.SpotTrainer })),
+);
+const StatsModal = lazy(() =>
+  import('./components/StatsModal').then((m) => ({ default: m.StatsModal })),
+);
+
+const LazyFallback = (
+  <div className="flex-1 flex items-center justify-center gap-2 text-xs text-slate-400">
+    <Loader2 className="w-5 h-5 animate-spin text-[#f5c430]" />
+    <span>Loading module...</span>
+  </div>
+);
 
 function configFromSettings(s: AppSettings): TableConfig {
   return {
@@ -462,7 +490,10 @@ export function App() {
   const botMeta = OPPONENT_ARCHETYPES[settings.difficulty];
 
   return (
-    <div className="h-full w-full flex flex-col bg-[#13161c] text-[#f4f4f6] overflow-hidden">
+    <div
+      data-felt={settings.feltTheme ?? 'emerald'}
+      className="h-full w-full flex flex-col bg-[#13161c] text-[#f4f4f6] overflow-hidden"
+    >
       <TopBar
         mode={mode}
         onSelectMode={setMode}
@@ -538,52 +569,64 @@ export function App() {
               onOpenInSpotLab={handleOpenCurrentHandInLab}
             />
           ) : (
-            <SixMaxTable
-              playerName={settings.playerName}
-              startingBB={settings.startingBB}
-              fourColor={settings.fourColor}
-              displayBB={settings.displayBB}
-              soundEnabled={settings.soundEnabled}
-              betPresets={settings.betPresets}
-              showRngPill={settings.showRngPill}
-              autoTopUp={settings.autoTopUp}
-            />
+            <Suspense fallback={LazyFallback}>
+              <SixMaxTable
+                playerName={settings.playerName}
+                startingBB={settings.startingBB}
+                fourColor={settings.fourColor}
+                displayBB={settings.displayBB}
+                soundEnabled={settings.soundEnabled}
+                betPresets={settings.betPresets}
+                showRngPill={settings.showRngPill}
+                autoTopUp={settings.autoTopUp}
+              />
+            </Suspense>
           )}
         </div>
       )}
 
       {mode === 'online' && (
-        <OnlineH2H
-          playerName={settings.playerName}
-          fourColor={settings.fourColor}
-          displayBB={settings.displayBB}
-          allInRunoutDrama={settings.allInRunoutDrama}
-          initialRoomCode={initialRoom}
-          initialMultiCode={initialMulti}
-          onConnectionChange={setOnlineConnected}
-          onHandCompleted={(completed, seat, oppName) =>
-            recordCompletedHand(completed, seat, oppName, 'online')
-          }
-        />
+        <Suspense fallback={LazyFallback}>
+          <OnlineH2H
+            playerName={settings.playerName}
+            fourColor={settings.fourColor}
+            displayBB={settings.displayBB}
+            allInRunoutDrama={settings.allInRunoutDrama}
+            initialRoomCode={initialRoom}
+            initialMultiCode={initialMulti}
+            onConnectionChange={setOnlineConnected}
+            onHandCompleted={(completed, seat, oppName) =>
+              recordCompletedHand(completed, seat, oppName, 'online')
+            }
+          />
+        </Suspense>
       )}
 
       {mode === 'trainer' && (
-        <SpotTrainer
-          fourColor={settings.fourColor}
-          heroProfile={heroProfile}
-          onOpenInSpotLab={handleOpenInSpotLab}
-        />
+        <Suspense fallback={LazyFallback}>
+          <SpotTrainer
+            fourColor={settings.fourColor}
+            heroProfile={heroProfile}
+            onOpenInSpotLab={handleOpenInSpotLab}
+          />
+        </Suspense>
       )}
 
       {mode === 'lab' && (
-        <SpotLab
-          fourColor={settings.fourColor}
-          heroProfile={heroProfile}
-          initialSpot={spotLabPreset}
-        />
+        <Suspense fallback={LazyFallback}>
+          <SpotLab
+            fourColor={settings.fourColor}
+            heroProfile={heroProfile}
+            initialSpot={spotLabPreset}
+          />
+        </Suspense>
       )}
 
-      {mode === 'ranges' && <PreflopCharts />}
+      {mode === 'ranges' && (
+        <Suspense fallback={LazyFallback}>
+          <PreflopCharts />
+        </Suspense>
+      )}
 
       {/* Mobile-only Thumb Bottom Tab Bar */}
       <MobileBottomNav
@@ -592,56 +635,58 @@ export function App() {
         onSelectMode={setMode}
       />
 
-      {coachOpen && (
-        <CoachDrawer
-          analysis={coachAnalysis}
-          loading={coachLoading}
-          coachMode={coachMode}
-          opponentLabel={botMeta.name}
-          onChangeMode={setCoachMode}
-          onApplyAction={hand.toAct === 0 && !hand.result ? handleHeroAction : undefined}
-          onClose={() => setCoachOpen(false)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {coachOpen && (
+          <CoachDrawer
+            analysis={coachAnalysis}
+            loading={coachLoading}
+            coachMode={coachMode}
+            opponentLabel={botMeta.name}
+            onChangeMode={setCoachMode}
+            onApplyAction={hand.toAct === 0 && !hand.result ? handleHeroAction : undefined}
+            onClose={() => setCoachOpen(false)}
+          />
+        )}
 
-      {reviewOpen && (
-        <HandReviewModal
-          hands={savedHands}
-          initialHandId={reviewHandId}
-          fourColor={settings.fourColor}
-          onImportHands={handleImportHands}
-          onOpenInSpotLab={handleOpenInSpotLab}
-          onClose={() => setReviewOpen(false)}
-        />
-      )}
+        {reviewOpen && (
+          <HandReviewModal
+            hands={savedHands}
+            initialHandId={reviewHandId}
+            fourColor={settings.fourColor}
+            onImportHands={handleImportHands}
+            onOpenInSpotLab={handleOpenInSpotLab}
+            onClose={() => setReviewOpen(false)}
+          />
+        )}
 
-      {statsOpen && (
-        <StatsModal
-          stats={stats}
-          heroProfile={heroProfile}
-          initialTab={statsInitialTab}
-          onResetStats={() => {
-            setStats(EMPTY_STATS);
-            saveStats(EMPTY_STATS);
-          }}
-          onResetProfile={() => {
-            const empty = createEmptyOpponentProfile();
-            setHeroProfile(empty);
-            saveOpponentProfile(empty);
-          }}
-          onClose={() => setStatsOpen(false)}
-        />
-      )}
+        {statsOpen && (
+          <StatsModal
+            stats={stats}
+            heroProfile={heroProfile}
+            initialTab={statsInitialTab}
+            onResetStats={() => {
+              setStats(EMPTY_STATS);
+              saveStats(EMPTY_STATS);
+            }}
+            onResetProfile={() => {
+              const empty = createEmptyOpponentProfile();
+              setHeroProfile(empty);
+              saveOpponentProfile(empty);
+            }}
+            onClose={() => setStatsOpen(false)}
+          />
+        )}
 
-      {settingsOpen && (
-        <SettingsModal
-          settings={settings}
-          onSave={handleSaveSettings}
-          onSyncPush={handleSyncPush}
-          onSyncPull={handleSyncPull}
-          onClose={() => setSettingsOpen(false)}
-        />
-      )}
+        {settingsOpen && (
+          <SettingsModal
+            settings={settings}
+            onSave={handleSaveSettings}
+            onSyncPush={handleSyncPush}
+            onSyncPull={handleSyncPull}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

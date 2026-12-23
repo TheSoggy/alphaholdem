@@ -31,20 +31,34 @@ export const StatsModal: React.FC<StatsModalProps> = ({
 
   const bb100 = stats.hands > 0 ? (stats.netBB / stats.hands) * 100 : 0;
   const pts = stats.bbHistory.length >= 2 ? stats.bbHistory : [0, 0];
-  const minVal = Math.min(0, ...pts);
-  const maxVal = Math.max(1, ...pts);
+  const evPts =
+    stats.evHistory && stats.evHistory.length >= 2 ? stats.evHistory : pts;
+  const minVal = Math.min(0, ...pts, ...evPts);
+  const maxVal = Math.max(1, ...pts, ...evPts);
   const span = Math.max(1, maxVal - minVal);
 
   const width = 340;
-  const height = 96;
-  const polyPoints = pts
-    .map((v, i) => {
-      const x = (i / Math.max(1, pts.length - 1)) * width;
-      const y = height - 8 - ((v - minVal) / span) * (height - 16);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const height = 104;
+  const toPoly = (arr: number[]) =>
+    arr
+      .map((v, i) => {
+        const x = (i / Math.max(1, arr.length - 1)) * width;
+        const y = height - 8 - ((v - minVal) / span) * (height - 16);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+  const polyPoints = toPoly(pts);
+  const evPolyPoints = toPoly(evPts);
   const zeroY = height - 8 - ((0 - minVal) / span) * (height - 16);
+  const evAdj = stats.evAdjustedBB ?? stats.netBB;
+  const runLuck = Math.round((stats.netBB - evAdj) * 10) / 10;
+
+  const breakdownRows = [
+    { label: 'BTN (In Position)', hands: stats.btnHands ?? 0, net: stats.btnNetBB ?? 0 },
+    { label: 'BB (Out of Position)', hands: stats.bbHands ?? 0, net: stats.bbNetBB ?? 0 },
+    { label: 'Single-Raised Pots', hands: stats.srpHands ?? 0, net: stats.srpNetBB ?? 0 },
+    { label: '3-Bet+ Pots', hands: stats.threeBetPotHands ?? 0, net: stats.threeBetPotNetBB ?? 0 },
+  ];
 
   const cards = [
     { label: 'Hands', value: String(stats.hands), color: 'text-white' },
@@ -133,13 +147,31 @@ export const StatsModal: React.FC<StatsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {tab === 'hud' ? (
             <>
-              <div className="rounded-xl bg-[#13161c] border border-white/8 p-3">
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-400 mb-1.5">
-                  <span>Bankroll Graph (BB)</span>
-                  <span className="tabular-nums text-white">
-                    {stats.netBB >= 0 ? '+' : ''}
-                    {stats.netBB.toFixed(1)} bb
-                  </span>
+              <div className="rounded-xl bg-[#13161c] border border-white/8 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-400">
+                  <div className="flex items-center gap-3">
+                    <span className="flex items-center gap-1 text-emerald-300">
+                      <span className="w-2.5 h-0.5 bg-emerald-400 inline-block rounded" />
+                      Actual: {stats.netBB >= 0 ? '+' : ''}
+                      {stats.netBB.toFixed(1)}bb
+                    </span>
+                    <span className="flex items-center gap-1 text-amber-300">
+                      <span className="w-2.5 h-0.5 bg-amber-400 inline-block rounded" />
+                      All-In EV: {evAdj >= 0 ? '+' : ''}
+                      {evAdj.toFixed(1)}bb
+                    </span>
+                  </div>
+                  {Math.abs(runLuck) >= 0.5 && (
+                    <span
+                      className={`px-1.5 py-0.2 rounded text-[10px] tabular-nums ${
+                        runLuck >= 0
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-rose-500/15 text-rose-300'
+                      }`}
+                    >
+                      {runLuck >= 0 ? `+${runLuck}bb above EV` : `${runLuck}bb below EV`}
+                    </span>
+                  )}
                 </div>
                 <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-24 overflow-visible">
                   <line
@@ -150,6 +182,17 @@ export const StatsModal: React.FC<StatsModalProps> = ({
                     stroke="rgba(255,255,255,0.16)"
                     strokeDasharray="4 4"
                   />
+                  {/* All-In Adjusted EV Yellow Line */}
+                  <polyline
+                    fill="none"
+                    stroke="#f5c430"
+                    strokeWidth="2"
+                    strokeDasharray="5 3"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={evPolyPoints}
+                  />
+                  {/* Actual Net BB Green/Rose Line */}
                   <polyline
                     fill="none"
                     stroke={stats.netBB >= 0 ? '#34d399' : '#fb7185'}
@@ -173,6 +216,44 @@ export const StatsModal: React.FC<StatsModalProps> = ({
                     </div>
                   </div>
                 ))}
+              </div>
+
+              {/* Positional & Pot-Type P&L Breakdown */}
+              <div className="rounded-xl bg-[#13161c] border border-white/8 p-3 space-y-1.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Positional & Pot-Type Breakdown
+                </div>
+                <div className="divide-y divide-white/6">
+                  {breakdownRows.map((row) => {
+                    const rate = row.hands > 0 ? (row.net / row.hands) * 100 : 0;
+                    return (
+                      <div
+                        key={row.label}
+                        className="py-1.5 flex items-center justify-between text-xs tabular-nums"
+                      >
+                        <span className="font-semibold text-slate-200">{row.label}</span>
+                        <div className="flex items-center gap-3">
+                          <span className="text-slate-400 text-[11px]">{row.hands}h</span>
+                          <span
+                            className={`font-black w-16 text-right ${
+                              row.net > 0
+                                ? 'text-emerald-400'
+                                : row.net < 0
+                                  ? 'text-rose-400'
+                                  : 'text-slate-300'
+                            }`}
+                          >
+                            {row.net >= 0 ? '+' : ''}
+                            {row.net.toFixed(1)}bb
+                          </span>
+                          <span className="text-[11px] text-slate-400 w-20 text-right">
+                            {row.hands > 0 ? `${rate >= 0 ? '+' : ''}${rate.toFixed(0)} bb/100` : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="flex justify-end">

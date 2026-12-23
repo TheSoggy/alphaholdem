@@ -16,8 +16,12 @@ export interface EloEntry {
 export interface MultiRoomSnapshot {
   roomCode: string;
   startingBB: number;
+  shotClockSec: number;
+  turnDeadlineMs: number | null;
+  shownSeats: number[];
   yourSeat: number | null;
-  seats: { seat: number; name: string; stack: number; connected: boolean }[];
+  yourSittingOut: boolean;
+  seats: { seat: number; name: string; stack: number; connected: boolean; sittingOut: boolean }[];
   hand: Omit<MultiHandState, 'deck'> | null;
   chat: { id: number; sender: string; text: string; ts: number }[];
 }
@@ -143,6 +147,30 @@ export class MultiRoomClient {
   sendChat(text: string): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'chat', text }));
+    }
+  }
+
+  rebuy(): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'rebuy' }));
+    }
+  }
+
+  toggleSitOut(): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'toggle_sitout' }));
+    }
+  }
+
+  showHand(): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'show_hand' }));
+    }
+  }
+
+  checkTimeout(): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'check_timeout' }));
     }
   }
 

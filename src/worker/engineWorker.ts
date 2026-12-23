@@ -3,7 +3,7 @@ import { analyzeSpot, auditPlayerAction } from '../engine/coach';
 import type { ActionAudit, CoachAnalysis, CoachMode } from '../engine/coach';
 import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
-import { ensureModelsLoaded, getLoadedModelTags } from '../engine/nn';
+import { ensureModelForDepth, ensureModelsLoaded, getLoadedModelTags } from '../engine/nn';
 import { computeRunoutHeatmap } from '../engine/runouts';
 import type { RunoutHeatmapResult } from '../engine/runouts';
 import { generateTrainingSpot } from '../engine/spots';
@@ -83,12 +83,17 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   try {
     if (req.type === 'init_models') {
-      const loaded = await ensureModelsLoaded(req.baseUrl);
+      // Load 100bb eagerly on startup; 25bb/50bb/200bb load lazily on demand to cut mobile boot bandwidth by 75%
+      const loaded = await ensureModelsLoaded(req.baseUrl, ['100bb']);
       const res: WorkerResponse = { id: req.id, ok: true, type: 'init_models', loaded };
       self.postMessage(res);
       return;
     }
     if (req.type === 'bot_action') {
+      const effBB =
+        Math.min(req.state.startingStacks[0], req.state.startingStacks[1]) /
+        Math.max(1, req.state.bigBlind);
+      await ensureModelForDepth(effBB);
       const action = chooseBotAction(req.state, {
         difficulty: req.difficulty,
         heroProfile: req.heroProfile,
@@ -97,6 +102,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const res: WorkerResponse = { id: req.id, ok: true, type: 'bot_action', action };
       self.postMessage(res);
     } else if (req.type === 'analyze_spot') {
+      const effBB =
+        Math.min(req.state.startingStacks[0], req.state.startingStacks[1]) /
+        Math.max(1, req.state.bigBlind);
+      await ensureModelForDepth(effBB);
       const analysis = analyzeSpot(req.state, req.heroSeat, {
         iterations: req.iterations ?? 20000,
         mode: req.mode ?? 'gto',
@@ -105,6 +114,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const res: WorkerResponse = { id: req.id, ok: true, type: 'analyze_spot', analysis };
       self.postMessage(res);
     } else if (req.type === 'generate_spot') {
+      if (req.filter?.stackDepth && req.filter.stackDepth !== 'all') {
+        await ensureModelForDepth(req.filter.stackDepth);
+      }
       const spot = generateTrainingSpot(req.filter ?? req.category, req.seed);
       const res: WorkerResponse = { id: req.id, ok: true, type: 'generate_spot', spot };
       self.postMessage(res);
@@ -117,6 +129,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const res: WorkerResponse = { id: req.id, ok: true, type: 'runout_heatmap', heatmap };
       self.postMessage(res);
     } else if (req.type === 'audit_hand') {
+      const effBB =
+        Math.min(req.savedHand.startingStacks[0], req.savedHand.startingStacks[1]) /
+        Math.max(1, req.savedHand.bigBlind);
+      await ensureModelForDepth(effBB);
       const items: HandAuditItem[] = [];
       const decisions = req.savedHand.actions.filter(
         (a) => a.type !== 'post_sb' && a.type !== 'post_bb',

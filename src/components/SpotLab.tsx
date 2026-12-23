@@ -68,6 +68,7 @@ type SolverTab = 'hero' | 'range' | 'runouts';
 interface TreeNode {
   label: string;
   actorIsBtn: boolean;
+  board: Card[];
   potBB: number;
   facingBetBB: number;
   effStackBB: number;
@@ -279,6 +280,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
 
   // Interactive Game-Tree Stack (empty = root node)
   const [treePath, setTreePath] = useState<TreeNode[]>([]);
+  const [streetPickerOpen, setStreetPickerOpen] = useState(false);
   // Custom Manual Villain Range override (null = auto GTO preflop range)
   const [customVillainRange, setCustomVillainRange] = useState<Record<string, number> | null>(null);
   const [rangeEditorOpen, setRangeEditorOpen] = useState(false);
@@ -417,6 +419,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
           : { mode: 'nash' };
 
     const curActorIsBtn = activeTreeNode ? activeTreeNode.actorIsBtn : heroIsBtn;
+    const curBoard = activeTreeNode ? activeTreeNode.board : compactBoard;
     const curPotBB = activeTreeNode ? activeTreeNode.potBB : potBB;
     const curFacingBB = activeTreeNode ? activeTreeNode.facingBetBB : facingBetBB;
     const curEffStackBB = activeTreeNode ? activeTreeNode.effStackBB : effStackBB;
@@ -428,13 +431,13 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
     engineClient
       .solveSubgame({
         heroCards: [heroCards[0], heroCards[1]],
-        board: compactBoard,
+        board: curBoard,
         heroIsBtn: curActorIsBtn,
         effStackBB: curEffStackBB,
         potBB: curPotBB,
         facingBetBB: curFacingBB,
         nodeLock,
-        iterations: 160,
+        iterations: 150,
         customHeroRange: curHeroRange,
         customVillainRange: curVilRange,
       })
@@ -508,6 +511,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
     if (actType === 'fold') return; // terminal node
 
     const curActorIsBtn = activeTreeNode ? activeTreeNode.actorIsBtn : heroIsBtn;
+    const curBoard = activeTreeNode ? activeTreeNode.board : compactBoard;
     const curPot = activeTreeNode ? activeTreeNode.potBB : potBB;
     const curFacing = activeTreeNode ? activeTreeNode.facingBetBB : facingBetBB;
     const curStack = activeTreeNode ? activeTreeNode.effStackBB : effStackBB;
@@ -528,6 +532,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
     const nextNode: TreeNode = {
       label: `${actorName} ${subgameResult.actionLabels[actionIdx]}`,
       actorIsBtn: !curActorIsBtn,
+      board: curBoard,
       potBB: nextPot,
       facingBetBB: nextFacing,
       effStackBB: nextStack,
@@ -535,6 +540,38 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
       oppRange: nextOppRange,
     };
     setTreePath((prev) => [...prev, nextNode]);
+  };
+
+  const handleDealTreeStreetCard = (card: Card) => {
+    if (!subgameResult) return;
+    const curBoard = activeTreeNode ? activeTreeNode.board : compactBoard;
+    if (curBoard.length >= 5 || curBoard.includes(card)) return;
+    const curActorIsBtn = activeTreeNode ? activeTreeNode.actorIsBtn : heroIsBtn;
+    const curPot = activeTreeNode ? activeTreeNode.potBB : potBB;
+    const curStack = activeTreeNode ? activeTreeNode.effStackBB : effStackBB;
+    const nextBoard = [...curBoard, card];
+    // On new street (Turn or River), BB (OOP, actorIsBtn=false) acts first with preserved ranges!
+    const bbRange = curActorIsBtn
+      ? subgameResult.villainRangeWeights
+      : subgameResult.heroRangeWeights;
+    const btnRange = curActorIsBtn
+      ? subgameResult.heroRangeWeights
+      : subgameResult.villainRangeWeights;
+    const streetTag = nextBoard.length === 4 ? 'Turn' : 'River';
+    setTreePath((prev) => [
+      ...prev,
+      {
+        label: `${streetTag} ${cardToString(card)}`,
+        actorIsBtn: false,
+        board: nextBoard,
+        potBB: curPot,
+        facingBetBB: 0,
+        effStackBB: curStack,
+        actorRange: bbRange,
+        oppRange: btnRange,
+      },
+    ]);
+    setStreetPickerOpen(false);
   };
 
   const toggleCustomVillainCell = (hc: string) => {
@@ -1181,6 +1218,63 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
                           </button>
                         );
                       })}
+                      {(activeTreeNode ? activeTreeNode.board.length : compactBoard.length) < 5 && (
+                        <button
+                          type="button"
+                          onClick={() => setStreetPickerOpen((v) => !v)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/50 text-emerald-200 cursor-pointer"
+                        >
+                          + Deal {(activeTreeNode ? activeTreeNode.board.length : compactBoard.length) === 3 ? 'Turn' : 'River'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Quick Next-Street Card Picker (preserves narrowed ranges!) */}
+                  {streetPickerOpen && (
+                    <div className="pt-1.5 border-t border-white/8 space-y-1">
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="font-bold text-emerald-300">
+                          Pick {(activeTreeNode ? activeTreeNode.board.length : compactBoard.length) === 3 ? 'Turn' : 'River'} card (keeps narrowed ranges):
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setStreetPickerOpen(false)}
+                          className="text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          Close
+                        </button>
+                      </div>
+                      {[3, 2, 1, 0].map((suit) => {
+                        const deadSet = new Set<Card>([
+                          ...(activeTreeNode ? activeTreeNode.board : compactBoard),
+                          ...(heroCards.filter((c): c is Card => c !== null)),
+                        ]);
+                        return (
+                          <div key={suit} className="grid grid-cols-13 gap-0.5">
+                            {RANK_ORDER.map((rank) => {
+                              const c = makeCard(rank, suit);
+                              const used = deadSet.has(c);
+                              return (
+                                <button
+                                  key={c}
+                                  type="button"
+                                  disabled={used}
+                                  onClick={() => handleDealTreeStreetCard(c)}
+                                  className={`py-0.5 rounded text-[9px] font-black cursor-pointer ${
+                                    used
+                                      ? 'bg-white/4 text-slate-600 cursor-not-allowed'
+                                      : 'bg-white/10 hover:bg-emerald-400 hover:text-[#13161c] text-slate-200'
+                                  }`}
+                                >
+                                  {RANK_CHARS[rank]}
+                                  {SUIT_SYMBOLS[suit]}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1508,6 +1602,42 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
                             );
                           })}
                         </div>
+
+                        {/* Combo-Level Suit Breakdown (Flush Draw vs Backdoor FD vs Blockers) */}
+                        {inspectedCell.combos && inspectedCell.combos.length > 0 && (
+                          <div className="pt-1.5 border-t border-white/8 space-y-1">
+                            <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                              Suit / Combo Breakdown ({inspectedCell.combos.length} suit group{inspectedCell.combos.length > 1 ? 's' : ''})
+                            </div>
+                            {inspectedCell.combos.map((cb, cIdx) => (
+                              <div key={cIdx} className="flex items-center gap-2 text-[10px]">
+                                <span className="font-black text-white w-12 shrink-0 tabular-nums">
+                                  {cardToString(cb.cards[0])} {cardToString(cb.cards[1])}
+                                </span>
+                                <span className="px-1.5 py-0.2 rounded bg-white/8 text-slate-300 font-semibold w-24 shrink-0 truncate">
+                                  {cb.suitTag}
+                                </span>
+                                <div className="flex-1 h-2 rounded-full overflow-hidden flex bg-white/10">
+                                  {cb.probs.map((p, aIdx) =>
+                                    p > 0.01 ? (
+                                      <div
+                                        key={aIdx}
+                                        style={{
+                                          width: `${p * 100}%`,
+                                          background: ACTION_COLOR[subgameResult.actionTypes[aIdx]],
+                                        }}
+                                        title={`${subgameResult.actionLabels[aIdx]}: ${Math.round(p * 100)}%`}
+                                      />
+                                    ) : null,
+                                  )}
+                                </div>
+                                <span className="text-emerald-300 font-bold tabular-nums w-12 text-right shrink-0">
+                                  {cb.equityPct}%
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
 

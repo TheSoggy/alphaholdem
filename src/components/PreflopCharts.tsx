@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Users } from 'lucide-react';
+import { Trophy, Users } from 'lucide-react';
 import { matrixCellLabel } from '../engine/cards';
 import {
   getAvailableScenarios,
@@ -14,6 +14,7 @@ import type {
   TablePosition,
   TableSeatCount,
 } from '../engine/ranges';
+import { IcmPanel } from './IcmPanel';
 
 const DEPTHS: StackDepthBB[] = [100, 50, 25];
 
@@ -26,6 +27,7 @@ const SCENARIO_LABELS: Record<MultiScenarioId, string> = {
 };
 
 export const PreflopCharts: React.FC = () => {
+  const [chartMode, setChartMode] = useState<'cash' | 'icm'>('cash');
   const [seats, setSeats] = useState<TableSeatCount>(2);
   const [heroPos, setHeroPos] = useState<TablePosition>('BTN');
   const [scenario, setScenario] = useState<MultiScenarioId>('rfi');
@@ -81,6 +83,38 @@ export const PreflopCharts: React.FC = () => {
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-2 sm:px-4 py-3">
       <div className="max-w-5xl mx-auto space-y-3 pb-20 sm:pb-8">
+        {/* Cash Charts vs Tournament ICM Switcher */}
+        <div className="flex items-center justify-center">
+          <div className="inline-flex items-center gap-1 bg-[#1c2029] p-1 rounded-xl border border-white/10">
+            <button
+              type="button"
+              onClick={() => setChartMode('cash')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                chartMode === 'cash'
+                  ? 'bg-[#f5c430] text-[#13161c]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" /> Cash Ranges (2–9 Seats)
+            </button>
+            <button
+              type="button"
+              onClick={() => setChartMode('icm')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                chartMode === 'icm'
+                  ? 'bg-[#f5c430] text-[#13161c]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Trophy className="w-3.5 h-3.5" /> Tournament ICM & Push/Fold
+            </button>
+          </div>
+        </div>
+
+        {chartMode === 'icm' ? (
+          <IcmPanel />
+        ) : (
+          <>
         {/* Table Size Slider + Dynamic Positions Bar */}
         <div className="rounded-2xl bg-[#1c2029] border border-white/10 p-3 space-y-2.5">
           {/* Top Row: Seats Slider + Stack Depth */}
@@ -340,6 +374,8 @@ export const PreflopCharts: React.FC = () => {
             )}
           </div>
         </div>
+          </>
+        )}
       </div>
     </div>
   );
