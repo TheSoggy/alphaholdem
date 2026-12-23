@@ -25,6 +25,9 @@ interface SixMaxTableProps {
   betPresets: [number, number, number];
   showRngPill: boolean;
   autoTopUp: boolean;
+  bbAnte?: boolean;
+  straddleEnabled?: boolean;
+  bombPotEvery?: 0 | 5 | 10;
 }
 
 const PERSONA_BADGE_STYLE: Record<MultiPersona, string> = {
@@ -36,13 +39,20 @@ const PERSONA_BADGE_STYLE: Record<MultiPersona, string> = {
   maniac: 'bg-rose-500/20 text-rose-300',
 };
 
-function makeInitialSixMax(playerName: string, startingBB: number): MultiHandState {
+function makeInitialSixMax(
+  playerName: string,
+  startingBB: number,
+  bbAnte = false,
+  straddle = false,
+): MultiHandState {
   const stack = startingBB * 2;
   return createMultiHand({
     handNumber: 1,
     smallBlind: 1,
     bigBlind: 2,
     buttonSeat: 0,
+    bbAnte,
+    straddle,
     players: [
       { name: playerName.trim() || 'Hero', persona: 'human', stack },
       ...SIX_MAX_AI_ROSTER.map((r) => ({ name: r.name, persona: r.persona, stack })),
@@ -59,9 +69,12 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
   betPresets,
   showRngPill,
   autoTopUp,
+  bbAnte = false,
+  straddleEnabled = false,
+  bombPotEvery = 0,
 }) => {
   const [hand, setHand] = useState<MultiHandState>(() =>
-    makeInitialSixMax(playerName, startingBB),
+    makeInitialSixMax(playerName, startingBB, bbAnte, straddleEnabled),
   );
   const [rngRoll, setRngRoll] = useState<number>(() => Math.floor(Math.random() * 100) + 1);
   const [coachOn, setCoachOn] = useState(false);
@@ -155,6 +168,7 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
         const act = chooseMultiwayBotAction(cur);
         if (act.type === 'fold') playSound('fold', soundEnabled);
         else if (act.type === 'check') playSound('check', soundEnabled);
+        else if (act.type === 'all_in') playSound('all_in', soundEnabled);
         else playSound('chip', soundEnabled);
         return applyMultiAction(cur, act);
       });
@@ -167,6 +181,7 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
     triggerHaptic(act.type === 'all_in' ? 'heavy' : act.type === 'fold' ? 'light' : 'medium');
     if (act.type === 'fold') playSound('fold', soundEnabled);
     else if (act.type === 'check') playSound('check', soundEnabled);
+    else if (act.type === 'all_in') playSound('all_in', soundEnabled);
     else playSound('chip', soundEnabled);
     setHand((cur) => applyMultiAction(cur, act));
   };
@@ -175,6 +190,8 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
     playSound('deal', soundEnabled);
     const startStack = startingBB * 2;
     setHand((cur) => {
+      const nextNum = cur.handNumber + 1;
+      const isBomb = bombPotEvery > 0 && nextNum % bombPotEvery === 0;
       const nextPlayers = cur.players.map((p) => ({
         name: p.seat === 0 ? playerName.trim() || 'Hero' : p.name,
         persona: p.persona,
@@ -184,10 +201,13 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
             : p.stack,
       }));
       return createMultiHand({
-        handNumber: cur.handNumber + 1,
+        handNumber: nextNum,
         smallBlind: 1,
         bigBlind: 2,
         buttonSeat: (cur.buttonSeat + 1) % nextPlayers.length,
+        bbAnte,
+        straddle: straddleEnabled,
+        bombPot: isBomb,
         players: nextPlayers,
       });
     });
@@ -195,7 +215,7 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
 
   const handleResetMatch = () => {
     playSound('deal', soundEnabled);
-    setHand(makeInitialSixMax(playerName, startingBB));
+    setHand(makeInitialSixMax(playerName, startingBB, bbAnte, straddleEnabled));
   };
 
   const presets = useMemo(() => {
@@ -382,13 +402,28 @@ export const SixMaxTable: React.FC<SixMaxTableProps> = ({
 
         {/* Center Pot + Community Board */}
         <div className="flex flex-col items-center justify-center gap-2 my-2 z-10">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center flex-wrap justify-center gap-1.5">
             <span className="px-3 py-1 rounded-full bg-black/45 border border-[#f5c430]/40 text-xs sm:text-sm font-black text-[#f5c430] tabular-nums">
               Pot {formatAmount(hand.pot, bb, displayBB)}
             </span>
             <span className="px-2 py-0.5 rounded-full bg-black/35 text-[10px] font-bold uppercase text-slate-300">
               {hand.street}
             </span>
+            {bombPotEvery > 0 && hand.handNumber % bombPotEvery === 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-rose-500/30 border border-rose-400/50 text-[10px] font-black text-rose-200">
+                💣 Bomb Pot
+              </span>
+            )}
+            {bbAnte && !(bombPotEvery > 0 && hand.handNumber % bombPotEvery === 0) && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/35 text-[10px] font-bold text-amber-200">
+                BB Ante
+              </span>
+            )}
+            {straddleEnabled && !(bombPotEvery > 0 && hand.handNumber % bombPotEvery === 0) && (
+              <span className="px-2 py-0.5 rounded-full bg-purple-500/25 border border-purple-400/40 text-[10px] font-bold text-purple-200">
+                2x Straddle
+              </span>
+            )}
           </div>
 
           <div className="flex items-center justify-center gap-1.5 sm:gap-2">

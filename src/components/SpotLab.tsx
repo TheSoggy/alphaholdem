@@ -294,6 +294,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
 
   const [heatmapResult, setHeatmapResult] = useState<RunoutHeatmapResult | null>(null);
   const [heatmapSolving, setHeatmapSolving] = useState(false);
+  const [heatmapMode, setHeatmapMode] = useState<'hero' | 'range'>('hero');
 
   // Hydrate when opened from "Open in Spot Lab" bridge
   useEffect(() => {
@@ -437,7 +438,6 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
         potBB: curPotBB,
         facingBetBB: curFacingBB,
         nodeLock,
-        iterations: 150,
         customHeroRange: curHeroRange,
         customVillainRange: curVilRange,
       })
@@ -489,7 +489,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
     });
 
     engineClient
-      .getRunoutHeatmap(state, 0)
+      .getRunoutHeatmap(state, 0, heatmapMode)
       .then((res) => {
         if (!cancelled) {
           setHeatmapResult(res);
@@ -503,7 +503,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
     return () => {
       cancelled = true;
     };
-  }, [solverTab, canRunout, heroCards, compactBoard, heroIsBtn, effStackBB, potBB, facingBetBB]);
+  }, [solverTab, canRunout, heroCards, compactBoard, heroIsBtn, effStackBB, potBB, facingBetBB, heatmapMode]);
 
   const handleStepGameTree = (actionIdx: number) => {
     if (!subgameResult) return;
@@ -1002,7 +1002,7 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
               {solverTab === 'range' && subgameResult && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-bold text-emerald-300 tabular-nums">
                   <Cpu className="w-3 h-3" />
-                  CFR+ · {subgameResult.iterations} iters · {subgameResult.solveMs}ms
+                  {subgameResult.engine === 'wasm' ? 'WASM CFR+' : 'CFR+'} · {subgameResult.iterations} iters · {subgameResult.solveMs}ms
                 </span>
               )}
             </div>
@@ -1641,6 +1641,92 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
                       </div>
                     )}
 
+                    {/* Flopzilla-Style Equity Distribution Curve + Board Hit Breakdown */}
+                    {subgameResult.equityCurve && subgameResult.equityCurve.length > 1 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                        {/* Cumulative Equity Distribution Curve (PioSOLVER / GTO Wizard style) */}
+                        <div className="rounded-xl bg-[#13161c] border border-white/8 p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] font-bold">
+                            <span className="uppercase tracking-wider text-slate-400">
+                              Equity Distribution Curve
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-emerald-300">● Actor</span>
+                              <span className="text-rose-300">● Opp</span>
+                            </div>
+                          </div>
+                          <svg viewBox="0 0 220 96" className="w-full h-24 overflow-visible">
+                            {[25, 50, 75].map((lvl) => (
+                              <line
+                                key={lvl}
+                                x1={0}
+                                y1={88 - (lvl / 100) * 80}
+                                x2={220}
+                                y2={88 - (lvl / 100) * 80}
+                                stroke="rgba(255,255,255,0.08)"
+                                strokeDasharray="3 3"
+                              />
+                            ))}
+                            <polyline
+                              fill="none"
+                              stroke="#fb7185"
+                              strokeWidth="2"
+                              points={subgameResult.equityCurve
+                                .map((pt) => `${(pt.pct / 100) * 220},${88 - (pt.villainEq / 100) * 80}`)
+                                .join(' ')}
+                            />
+                            <polyline
+                              fill="none"
+                              stroke="#34d399"
+                              strokeWidth="2.2"
+                              points={subgameResult.equityCurve
+                                .map((pt) => `${(pt.pct / 100) * 220},${88 - (pt.heroEq / 100) * 80}`)
+                                .join(' ')}
+                            />
+                          </svg>
+                          <div className="flex justify-between text-[9px] text-slate-500">
+                            <span>0% (Weakest)</span>
+                            <span>50%</span>
+                            <span>100% (Nuts)</span>
+                          </div>
+                        </div>
+
+                        {/* Side-by-Side Board Hit Distribution */}
+                        <div className="rounded-xl bg-[#13161c] border border-white/8 p-2.5 space-y-1">
+                          <div className="flex items-center justify-between text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                            <span>Board Hit Breakdown</span>
+                            <span>Actor / Opp</span>
+                          </div>
+                          {subgameResult.hitBreakdown.map((row) => (
+                            <div key={row.label} className="space-y-0.5">
+                              <div className="flex items-center justify-between text-[10px]">
+                                <span className="text-slate-300 truncate">{row.label}</span>
+                                <span className="tabular-nums font-bold">
+                                  <span className="text-emerald-300">{row.heroPct.toFixed(0)}%</span>
+                                  <span className="text-slate-500 mx-1">/</span>
+                                  <span className="text-rose-300">{row.villainPct.toFixed(0)}%</span>
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-2 gap-1 h-1">
+                                <div className="bg-white/8 rounded-full overflow-hidden">
+                                  <div
+                                    className="h-full bg-emerald-400"
+                                    style={{ width: `${Math.min(100, row.heroPct)}%` }}
+                                  />
+                                </div>
+                                <div className="bg-white/8 rounded-full overflow-hidden">
+                                  <div
+                                    className="h-full bg-rose-400"
+                                    style={{ width: `${Math.min(100, row.villainPct)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Hand-Bucket Breakdown */}
                     <div className="space-y-1.5">
                       <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -1683,9 +1769,38 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile, initia
               </div>
             )}
 
-            {/* TAB 3: 52-CARD RUNOUT HEATMAP */}
+            {/* TAB 3: 52-CARD RUNOUT HEATMAP (HERO HAND OR FULL RANGE SHIFT) */}
             {solverTab === 'runouts' && (
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1 bg-[#13161c] p-0.5 rounded-lg border border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => setHeatmapMode('hero')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        heatmapMode === 'hero'
+                          ? 'bg-[#f5c430] text-[#13161c]'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Hero Hand Shift
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHeatmapMode('range')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        heatmapMode === 'range'
+                          ? 'bg-[#f5c430] text-[#13161c]'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Range-vs-Range Shift
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    Tap any card to deal it onto the board
+                  </span>
+                </div>
                 {heatmapSolving || !heatmapResult ? (
                   <div className="py-16 flex flex-col items-center justify-center gap-2 text-slate-400">
                     <Loader2 className="w-6 h-6 animate-spin text-[#f5c430]" />

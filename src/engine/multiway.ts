@@ -123,6 +123,9 @@ export function createMultiHand(opts: {
   bigBlind?: number;
   buttonSeat: number;
   players: { name: string; persona: MultiPersona; stack: number }[];
+  bbAnte?: boolean;
+  straddle?: boolean;
+  bombPot?: boolean;
   rng?: () => number;
 }): MultiHandState {
   const sb = opts.smallBlind ?? 1;
@@ -154,6 +157,37 @@ export function createMultiHand(opts: {
   const actions: MultiActionRecord[] = [];
   let pot = 0;
 
+  if (opts.bombPot) {
+    const ante = roundChips(bb * 4);
+    for (const pl of players) {
+      const paid = roundChips(Math.min(pl.stack, ante));
+      pl.stack = roundChips(pl.stack - paid);
+      pl.handBet = roundChips(pl.handBet + paid);
+      if (pl.stack <= 0) pl.allIn = true;
+      pl.lastActionLabel = '💣 Bomb';
+      pot = roundChips(pot + paid);
+    }
+    deck.pop();
+    const flop = [deck.pop()!, deck.pop()!, deck.pop()!];
+    return {
+      handNumber: opts.handNumber,
+      smallBlind: sb,
+      bigBlind: bb,
+      buttonSeat,
+      street: 'flop',
+      deck,
+      board: flop,
+      pot,
+      currentBet: 0,
+      lastRaiseSize: bb,
+      toAct: nextActiveSeat(players, buttonSeat),
+      players,
+      actions,
+      result: null,
+      startingStacks: opts.players.map((p) => roundChips(p.stack)),
+    };
+  }
+
   const post = (seat: number, amount: number, type: 'post_sb' | 'post_bb') => {
     const p = players[seat];
     const paid = roundChips(Math.min(p.stack, amount));
@@ -178,7 +212,35 @@ export function createMultiHand(opts: {
   post(sbSeat, sb, 'post_sb');
   post(bbSeat, bb, 'post_bb');
 
-  const firstToAct = nextActiveSeat(players, bbSeat);
+  if (opts.bbAnte) {
+    const bbp = players[bbSeat];
+    const antePaid = roundChips(Math.min(bbp.stack, bb));
+    bbp.stack = roundChips(bbp.stack - antePaid);
+    bbp.handBet = roundChips(bbp.handBet + antePaid);
+    pot = roundChips(pot + antePaid);
+    if (bbp.stack <= 0) bbp.allIn = true;
+    bbp.lastActionLabel = 'BB+Ante';
+  }
+
+  let actStartFrom = bbSeat;
+  let currentBet = Math.max(players[sbSeat].streetBet, players[bbSeat].streetBet);
+
+  if (opts.straddle && n >= 3) {
+    const utgSeat = (bbSeat + 1) % n;
+    const utg = players[utgSeat];
+    if (utg.stack >= bb * 2) {
+      const strAmt = roundChips(bb * 2);
+      utg.stack = roundChips(utg.stack - strAmt);
+      utg.streetBet = strAmt;
+      utg.handBet = strAmt;
+      pot = roundChips(pot + strAmt);
+      utg.lastActionLabel = 'Straddle 2x';
+      currentBet = strAmt;
+      actStartFrom = utgSeat;
+    }
+  }
+
+  const firstToAct = nextActiveSeat(players, actStartFrom);
   const state: MultiHandState = {
     handNumber: opts.handNumber,
     smallBlind: sb,
@@ -188,7 +250,7 @@ export function createMultiHand(opts: {
     deck,
     board: [],
     pot,
-    currentBet: Math.max(players[sbSeat].streetBet, players[bbSeat].streetBet),
+    currentBet,
     lastRaiseSize: bb,
     toAct: firstToAct,
     players,

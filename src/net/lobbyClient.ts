@@ -26,6 +26,49 @@ export interface MultiRoomSnapshot {
   chat: { id: number; sender: string; text: string; ts: number }[];
 }
 
+export interface DailyScoreEntry {
+  name: string;
+  scorePct: number;
+  evLossBB: number;
+  emojis: string;
+  ts: number;
+}
+
+export async function fetchDailyLeaderboard(date: string): Promise<DailyScoreEntry[]> {
+  try {
+    const res = await fetch(
+      `${getSyncApiBase()}/api/lobby/daily?date=${encodeURIComponent(date)}`,
+      { cache: 'no-store' },
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as { leaderboard?: DailyScoreEntry[] };
+    return json.leaderboard ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function submitDailyScore(payload: {
+  date: string;
+  name: string;
+  scorePct: number;
+  evLossBB: number;
+  emojis: string;
+}): Promise<DailyScoreEntry[]> {
+  try {
+    const res = await fetch(`${getSyncApiBase()}/api/lobby/daily`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { leaderboard?: DailyScoreEntry[] };
+    return json.leaderboard ?? [];
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchEloLeaderboard(): Promise<{
   leaderboard: EloEntry[];
   waitingCount: number;

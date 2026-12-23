@@ -4,6 +4,7 @@ import type { CoachAnalysis, CoachMode } from '../engine/coach';
 import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
 import { ensureModelsLoaded } from '../engine/nn';
+import { ensureWasmCfrLoaded } from '../engine/wasmCfr';
 import { computeRunoutHeatmap } from '../engine/runouts';
 import type { RunoutHeatmapResult } from '../engine/runouts';
 import { generateTrainingSpot } from '../engine/spots';
@@ -71,7 +72,11 @@ class EngineClient {
 
   private async runOnMainThread(req: WorkerRequest): Promise<WorkerResponse> {
     if (req.type === 'init_models') {
-      const loaded = await ensureModelsLoaded(req.baseUrl);
+      const wasmBase = req.baseUrl.replace(/\/models\/?$/, '/wasm');
+      const [loaded] = await Promise.all([
+        ensureModelsLoaded(req.baseUrl),
+        ensureWasmCfrLoaded(wasmBase).catch(() => false),
+      ]);
       return { id: req.id, ok: true, type: 'init_models', loaded };
     }
     if (req.type === 'bot_action') {
@@ -119,7 +124,7 @@ class EngineClient {
         id: req.id,
         ok: true,
         type: 'runout_heatmap',
-        heatmap: computeRunoutHeatmap(req.state, req.heroSeat),
+        heatmap: computeRunoutHeatmap(req.state, req.heroSeat, req.mode ?? 'hero'),
       };
     }
     const items: HandAuditItem[] = [];
@@ -208,8 +213,9 @@ class EngineClient {
   async getRunoutHeatmap(
     state: HandState,
     heroSeat: SeatIndex,
+    mode: 'hero' | 'range' = 'hero',
   ): Promise<RunoutHeatmapResult | null> {
-    const res = await this.call({ type: 'runout_heatmap', state, heroSeat });
+    const res = await this.call({ type: 'runout_heatmap', state, heroSeat, mode });
     if (res.ok && res.type === 'runout_heatmap') return res.heatmap;
     return null;
   }

@@ -29,6 +29,11 @@ export interface AppSettings {
   betPresets: [number, number, number];
   showRngPill: boolean;
   feltTheme: FeltTheme;
+  liveGradeToast: boolean;
+  runItTwice: boolean;
+  bbAnte: boolean;
+  straddleEnabled: boolean;
+  bombPotEvery: 0 | 5 | 10;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -47,6 +52,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   betPresets: [33, 66, 125],
   showRngPill: true,
   feltTheme: 'emerald',
+  liveGradeToast: true,
+  runItTwice: false,
+  bbAnte: false,
+  straddleEnabled: false,
+  bombPotEvery: 0,
 };
 
 const SETTINGS_KEY = 'alphaholdem_settings_v2';
@@ -261,5 +271,29 @@ export function updateStatsWithHand(
     threeBetPotHands: (prev.threeBetPotHands ?? 0) + (is3BP ? 1 : 0),
     threeBetPotNetBB:
       Math.round(((prev.threeBetPotNetBB ?? 0) + (is3BP ? deltaBB : 0)) * 100) / 100,
+    gtoDecisions: prev.gtoDecisions ?? 0,
+    gtoOptimal: prev.gtoOptimal ?? 0,
+    evLossByStreet: prev.evLossByStreet ?? { preflop: 0, flop: 0, turn: 0, river: 0 },
+  };
+}
+
+export function recordLiveDecisionGrade(
+  prev: SessionStats,
+  street: 'preflop' | 'flop' | 'turn' | 'river',
+  isOptimal: boolean,
+  evLossBB: number,
+): SessionStats {
+  const bySt = {
+    preflop: prev.evLossByStreet?.preflop ?? 0,
+    flop: prev.evLossByStreet?.flop ?? 0,
+    turn: prev.evLossByStreet?.turn ?? 0,
+    river: prev.evLossByStreet?.river ?? 0,
+  };
+  bySt[street] = Math.round((bySt[street] + Math.max(0, evLossBB)) * 100) / 100;
+  return {
+    ...prev,
+    gtoDecisions: (prev.gtoDecisions ?? 0) + 1,
+    gtoOptimal: (prev.gtoOptimal ?? 0) + (isOptimal ? 1 : 0),
+    evLossByStreet: bySt,
   };
 }

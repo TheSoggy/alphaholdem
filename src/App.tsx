@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { auditPlayerAction } from './engine/coach';
 import type { CoachAnalysis, CoachMode } from './engine/coach';
 import {
   createEmptyOpponentProfile,
@@ -20,6 +21,7 @@ import type {
 } from './engine/types';
 import { EMPTY_STATS } from './engine/types';
 import { PokerTable } from './components/PokerTable';
+import type { LiveGradeToast } from './components/PokerTable';
 import type { SpotLabPreset } from './components/SpotLab';
 import { MobileBottomNav, TopBar } from './components/TopBar';
 import type { AppMode } from './components/TopBar';
@@ -32,6 +34,7 @@ import {
   loadSettings,
   loadStats,
   persistSavedHands,
+  recordLiveDecisionGrade,
   saveOpponentProfile,
   saveSettings,
   saveStats,
@@ -76,7 +79,8 @@ const LazyFallback = (
   </div>
 );
 
-function configFromSettings(s: AppSettings): TableConfig {
+function configFromSettings(s: AppSettings, handNumber = 1): TableConfig {
+  const isBombPot = s.bombPotEvery > 0 && handNumber > 0 && handNumber % s.bombPotEvery === 0;
   return {
     format: s.format,
     smallBlind: 1,
@@ -84,6 +88,10 @@ function configFromSettings(s: AppSettings): TableConfig {
     startingStack: s.startingBB * 2,
     autoTopUp: s.format === 'cash' ? s.autoTopUp : false,
     sngHandsPerLevel: 8,
+    runItTwice: s.runItTwice,
+    bbAnte: s.bbAnte,
+    straddle: s.straddleEnabled,
+    bombPot: isBombPot,
   };
 }
 
@@ -116,7 +124,7 @@ function makeFreshAiHand(
   const bot = OPPONENT_ARCHETYPES[settings.difficulty];
   return createHand({
     handNumber,
-    config: configFromSettings(settings),
+    config: configFromSettings(settings, handNumber),
     buttonSeat,
     stacks,
     names: [settings.playerName.trim() || 'Hero', bot.name],
@@ -155,6 +163,8 @@ export function App() {
   const [coachMode, setCoachMode] = useState<CoachMode>('gto');
   const [coachLoading, setCoachLoading] = useState(false);
   const [coachAnalysis, setCoachAnalysis] = useState<CoachAnalysis | null>(null);
+  const [liveGradeToast, setLiveGradeToast] = useState<LiveGradeToast | null>(null);
+  const gradeToastTimerRef = useRef<number | null>(null);
 
   const [reviewOpen, setReviewOpen] = useState(Boolean(initialUrl.sharedHand));
   const [reviewHandId, setReviewHandId] = useState<string | null>(
@@ -344,6 +354,7 @@ export function App() {
           setBotThinking(false);
           if (botAct.type === 'fold') playSound('fold', settings.soundEnabled);
           else if (botAct.type === 'check') playSound('check', settings.soundEnabled);
+          else if (botAct.type === 'all_in') playSound('all_in', settings.soundEnabled);
           else playSound('chip', settings.soundEnabled);
 
           setHand((cur) => {
@@ -407,13 +418,44 @@ export function App() {
       if (hand.result || hand.toAct !== 0) return;
       if (action.type === 'fold') playSound('fold', settings.soundEnabled);
       else if (action.type === 'check') playSound('check', settings.soundEnabled);
+      else if (action.type === 'all_in') playSound('all_in', settings.soundEnabled);
       else playSound('chip', settings.soundEnabled);
+
+      const preState = hand;
+      if (settings.liveGradeToast && preState.street !== 'showdown') {
+        const street = preState.street;
+        engineClient
+          .analyzeSpot(preState, 0, { iterations: 4500, mode: 'gto' })
+          .then((analysis) => {
+            if (!analysis) return;
+            const audit = auditPlayerAction(analysis, {
+              type: action.type,
+              streetTotal: action.amount,
+            });
+            setLiveGradeToast({
+              id: Date.now(),
+              grade: audit.grade,
+              evLossBB: audit.evLossBB,
+              bestLabel: analysis.recommended.label,
+            });
+            if (gradeToastTimerRef.current) window.clearTimeout(gradeToastTimerRef.current);
+            gradeToastTimerRef.current = window.setTimeout(() => setLiveGradeToast(null), 2800);
+            const isOptimal = audit.grade === 'Best' || audit.grade === 'Good';
+            setStats((prev) => {
+              const next = recordLiveDecisionGrade(prev, street, isOptimal, audit.evLossBB);
+              saveStats(next);
+              return next;
+            });
+          })
+          .catch(() => {});
+      }
+
       setHand((cur) => {
         if (cur.result || cur.toAct !== 0) return cur;
         return applyAction(cur, action);
       });
     },
-    [hand.result, hand.toAct, settings.soundEnabled],
+    [hand, settings.soundEnabled, settings.liveGradeToast],
   );
 
   const handleNextHand = useCallback(() => {
@@ -557,6 +599,7 @@ export function App() {
               canReviewHand={savedHands.length > 0}
               showCoachButton
               liveCoachHint={settings.showLiveCoachHint ? coachAnalysis : null}
+              liveGradeToast={liveGradeToast}
               matchWinner={matchWinner}
               onAction={handleHeroAction}
               onNextHand={handleNextHand}
@@ -579,6 +622,9 @@ export function App() {
                 betPresets={settings.betPresets}
                 showRngPill={settings.showRngPill}
                 autoTopUp={settings.autoTopUp}
+                bbAnte={settings.bbAnte}
+                straddleEnabled={settings.straddleEnabled}
+                bombPotEvery={settings.bombPotEvery}
               />
             </Suspense>
           )}
@@ -606,6 +652,7 @@ export function App() {
         <Suspense fallback={LazyFallback}>
           <SpotTrainer
             fourColor={settings.fourColor}
+            playerName={settings.playerName}
             heroProfile={heroProfile}
             onOpenInSpotLab={handleOpenInSpotLab}
           />

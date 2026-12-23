@@ -75,6 +75,9 @@ export interface HandResult {
   evaluations: [HandEvaluation | null, HandEvaluation | null];
   winningCards: Card[];
   summary: string;
+  /** Optional second runout board when Run It Twice triggers on an all-in before River */
+  secondBoard?: Card[];
+  runItTwiceSummary?: string;
 }
 
 export interface TableConfig {
@@ -85,6 +88,11 @@ export interface TableConfig {
   autoTopUp: boolean;
   /** For SNG: hands per blind level before doubling/escalating */
   sngHandsPerLevel: number;
+  /** Live cash realism options */
+  runItTwice?: boolean;
+  bbAnte?: boolean;
+  straddle?: boolean;
+  bombPot?: boolean;
 }
 
 export interface HandState {
@@ -150,6 +158,9 @@ export interface SessionStats {
   srpNetBB: number;
   threeBetPotHands: number;
   threeBetPotNetBB: number;
+  gtoDecisions: number;
+  gtoOptimal: number;
+  evLossByStreet: { preflop: number; flop: number; turn: number; river: number };
 }
 
 export const EMPTY_STATS: SessionStats = {
@@ -174,6 +185,9 @@ export const EMPTY_STATS: SessionStats = {
   srpNetBB: 0,
   threeBetPotHands: 0,
   threeBetPotNetBB: 0,
+  gtoDecisions: 0,
+  gtoOptimal: 0,
+  evLossByStreet: { preflop: 0, flop: 0, turn: 0, river: 0 },
 };
 
 export const SNG_BLIND_SCHEDULE: readonly [number, number][] = [

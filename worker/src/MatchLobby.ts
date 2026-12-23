@@ -195,6 +195,63 @@ export class MatchLobby implements DurableObject {
       }
     }
 
+    // Daily 5-Spot GTO Challenge Leaderboard (/api/lobby/daily)
+    if (path.endsWith('/daily')) {
+      const todayKey = new Date().toISOString().slice(0, 10);
+      if (request.method === 'GET') {
+        const date = (url.searchParams.get('date') ?? todayKey).slice(0, 10);
+        const key = `daily_${date}`;
+        const entries =
+          (await this.state.storage.get<
+            { name: string; scorePct: number; evLossBB: number; emojis: string; ts: number }[]
+          >(key)) ?? [];
+        entries.sort((a, b) => b.scorePct - a.scorePct || a.evLossBB - b.evLossBB);
+        return json({ date, leaderboard: entries.slice(0, 25) });
+      }
+      if (request.method === 'POST') {
+        try {
+          const body = (await request.json()) as {
+            date?: string;
+            name?: string;
+            scorePct?: number;
+            evLossBB?: number;
+            emojis?: string;
+          };
+          const date = (body.date ?? todayKey).slice(0, 10);
+          const name = (body.name ?? 'Hero').trim().slice(0, 18) || 'Hero';
+          const scorePct = Math.max(0, Math.min(100, Math.round(Number(body.scorePct) || 0)));
+          const evLossBB = Math.max(0, Math.round((Number(body.evLossBB) || 0) * 100) / 100);
+          const emojis = String(body.emojis ?? '').slice(0, 20);
+          const key = `daily_${date}`;
+          const entries =
+            (await this.state.storage.get<
+              { name: string; scorePct: number; evLossBB: number; emojis: string; ts: number }[]
+            >(key)) ?? [];
+          const existingIdx = entries.findIndex(
+            (e) => e.name.toLowerCase() === name.toLowerCase(),
+          );
+          const rec = { name, scorePct, evLossBB, emojis, ts: Date.now() };
+          if (existingIdx >= 0) {
+            // Keep player's best run for the day
+            if (
+              scorePct > entries[existingIdx].scorePct ||
+              (scorePct === entries[existingIdx].scorePct &&
+                evLossBB < entries[existingIdx].evLossBB)
+            ) {
+              entries[existingIdx] = rec;
+            }
+          } else {
+            entries.push(rec);
+          }
+          entries.sort((a, b) => b.scorePct - a.scorePct || a.evLossBB - b.evLossBB);
+          await this.state.storage.put(key, entries.slice(0, 60));
+          return json({ ok: true, date, leaderboard: entries.slice(0, 25) });
+        } catch {
+          return json({ error: 'Malformed JSON' }, 400);
+        }
+      }
+    }
+
     return json({ error: 'Not found' }, 404);
   }
 }

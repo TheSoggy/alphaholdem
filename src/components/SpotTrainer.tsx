@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  CalendarDays,
+  Check,
   CheckCircle2,
   ChevronRight,
   Flame,
   FlaskConical,
   Loader2,
   Play,
+  Share2,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Target,
+  Trophy,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -30,17 +34,46 @@ import type {
   TrainingSpot,
 } from '../engine/spots';
 import type { HandState } from '../engine/types';
+import { fetchDailyLeaderboard, submitDailyScore } from '../net/lobbyClient';
+import type { DailyScoreEntry } from '../net/lobbyClient';
 import { engineClient } from '../worker/engineClient';
 import { PlayingCard } from './PlayingCard';
 import type { SpotLabPreset } from './SpotLab';
 
 interface SpotTrainerProps {
   fourColor: boolean;
+  playerName?: string;
   heroProfile?: OpponentProfile;
   onOpenInSpotLab?: (preset: SpotLabPreset) => void;
 }
 
-type TrainerMode = 'single' | 'full_hand' | 'six_max';
+type TrainerMode = 'single' | 'daily' | 'full_hand' | 'six_max';
+
+const STUDY_PACKS: { id: string; label: string; filter: SpotFilter }[] = [
+  { id: '3bp_oop', label: '3-Bet Pots OOP', filter: { street: 'flop', potType: '3bp', position: 'oop', stackDepth: 100, texture: 'all' } },
+  { id: 'monotone', label: 'Monotone Flops', filter: { street: 'flop', potType: 'all', position: 'all', stackDepth: 100, texture: 'monotone' } },
+  { id: 'river_bc', label: 'River Bluff-Catch', filter: { street: 'river', potType: 'all', position: 'all', stackDepth: 100, texture: 'all' } },
+  { id: 'paired', label: 'Paired Boards', filter: { street: 'flop', potType: 'all', position: 'all', stackDepth: 100, texture: 'paired' } },
+  { id: 'short25', label: '25bb Short-Stack', filter: { street: 'all', potType: 'all', position: 'all', stackDepth: 25, texture: 'all' } },
+];
+
+const DAILY_FILTERS: SpotFilter[] = [
+  { street: 'preflop', potType: 'all', position: 'all', stackDepth: 100, texture: 'all' },
+  { street: 'flop', potType: 'srp', position: 'ip', stackDepth: 100, texture: 'dry' },
+  { street: 'flop', potType: '3bp', position: 'oop', stackDepth: 100, texture: 'wet' },
+  { street: 'turn', potType: 'all', position: 'all', stackDepth: 100, texture: 'all' },
+  { street: 'river', potType: 'all', position: 'all', stackDepth: 100, texture: 'all' },
+];
+
+function dailySeedFor(dateKey: string, idx: number): number {
+  let h = 2166136261;
+  const s = `${dateKey}#spot#${idx}`;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) || 1;
+}
 
 const CATEGORIES: { id: SpotCategory; label: string }[] = [
   { id: 'all', label: 'All Streets' },
@@ -109,10 +142,23 @@ function spotStateToLabPreset(state: HandState, heroSeat: 0 | 1): SpotLabPreset 
 
 export const SpotTrainer: React.FC<SpotTrainerProps> = ({
   fourColor,
+  playerName = 'Hero',
   heroProfile,
   onOpenInSpotLab,
 }) => {
   const [trainerMode, setTrainerMode] = useState<TrainerMode>('single');
+
+  // Daily 5-Spot GTO Challenge state
+  const todayKey = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const [dailyIdx, setDailyIdx] = useState(0);
+  const [dailySpot, setDailySpot] = useState<TrainingSpot | null>(null);
+  const [dailyLoading, setDailyLoading] = useState(false);
+  const [dailyPicked, setDailyPicked] = useState<CoachCandidate | null>(null);
+  const [dailyResults, setDailyResults] = useState<
+    { grade: ActionAudit['grade']; evLossBB: number; emoji: string }[]
+  >([]);
+  const [dailyBoard, setDailyBoard] = useState<DailyScoreEntry[]>([]);
+  const [dailyCopied, setDailyCopied] = useState(false);
 
   // Single-spot state
   const [category, setCategory] = useState<SpotCategory>('all');
@@ -186,6 +232,76 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({
       loadNextSpot(activeFilter);
     }
   }, [trainerMode, activeFilter, loadNextSpot]);
+
+  // Load deterministic Daily 5-Spot Challenge spot + leaderboard
+  useEffect(() => {
+    if (trainerMode !== 'daily') return;
+    fetchDailyLeaderboard(todayKey).then(setDailyBoard).catch(() => {});
+    if (dailyIdx >= 5) return;
+    let cancelled = false;
+    setDailyLoading(true);
+    setDailyPicked(null);
+    const flt = DAILY_FILTERS[dailyIdx];
+    engineClient
+      .generateSpot(flt.street, dailySeedFor(todayKey, dailyIdx), flt)
+      .then((sp) => {
+        if (!cancelled) {
+          setDailySpot(sp);
+          setDailyLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDailyLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [trainerMode, dailyIdx, todayKey]);
+
+  const shuffledDailyCandidates = useMemo(() => {
+    if (!dailySpot) return [];
+    const arr = [...dailySpot.analysis.candidates];
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  }, [dailySpot?.id]);
+
+  const handleDailyChoose = (cand: CoachCandidate) => {
+    if (!dailySpot || dailyPicked) return;
+    const res = auditPlayerAction(dailySpot.analysis, {
+      type: cand.action.type,
+      streetTotal: cand.action.amount,
+    });
+    const emoji =
+      res.grade === 'Best' || res.grade === 'Good'
+        ? '🟩'
+        : res.grade === 'Inaccuracy'
+          ? '🟨'
+          : '🟥';
+    setDailyPicked(cand);
+    const nextRes = [...dailyResults, { grade: res.grade, evLossBB: res.evLossBB, emoji }];
+    setDailyResults(nextRes);
+    if (nextRes.length === 5) {
+      const okCount = nextRes.filter((r) => r.emoji === '🟩').length;
+      const scorePct = Math.round((okCount / 5) * 100);
+      const evLossBB =
+        Math.round(nextRes.reduce((acc, r) => acc + r.evLossBB, 0) * 100) / 100;
+      const emojis = nextRes.map((r) => r.emoji).join('');
+      submitDailyScore({
+        date: todayKey,
+        name: playerName.trim() || 'Hero',
+        scorePct,
+        evLossBB,
+        emojis,
+      })
+        .then(setDailyBoard)
+        .catch(() => {});
+    }
+  };
 
   // Start / advance Full-Hand GTO Drill
   const startNewFullHand = useCallback(() => {
@@ -364,11 +480,11 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({
       <div className="max-w-2xl mx-auto space-y-2.5 pb-20 sm:pb-6">
         {/* Mode Switcher + Scorebar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1 bg-[#1c2029] p-1 rounded-xl border border-white/10">
+          <div className="flex items-center gap-1 bg-[#1c2029] p-1 rounded-xl border border-white/10 overflow-x-auto">
             <button
               type="button"
               onClick={() => setTrainerMode('single')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer ${
                 trainerMode === 'single'
                   ? 'bg-[#f5c430] text-[#13161c]'
                   : 'text-slate-300 hover:text-white'
@@ -378,25 +494,36 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setTrainerMode('daily')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                trainerMode === 'daily'
+                  ? 'bg-[#f5c430] text-[#13161c]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <CalendarDays className="w-3.5 h-3.5" /> Daily 5
+            </button>
+            <button
+              type="button"
               onClick={() => setTrainerMode('full_hand')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer ${
                 trainerMode === 'full_hand'
                   ? 'bg-[#f5c430] text-[#13161c]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              <Play className="w-3.5 h-3.5" /> Full-Hand Drill
+              <Play className="w-3.5 h-3.5" /> Full-Hand
             </button>
             <button
               type="button"
               onClick={() => setTrainerMode('six_max')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer ${
                 trainerMode === 'six_max'
                   ? 'bg-[#f5c430] text-[#13161c]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              <Users className="w-3.5 h-3.5" /> 6-Max Drill
+              <Users className="w-3.5 h-3.5" /> 6-Max
             </button>
           </div>
 
@@ -425,9 +552,33 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({
           </div>
         </div>
 
-        {/* MODE 1: SINGLE SPOT WITH GRANULAR FILTERS & LEAK TARGETING */}
+        {/* MODE 1: SINGLE SPOT WITH CURATED STUDY PACKS, GRANULAR FILTERS & LEAK TARGETING */}
         {trainerMode === 'single' && (
           <>
+            {/* Curated Study Packs */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0">
+                Packs:
+              </span>
+              {STUDY_PACKS.map((pk) => (
+                <button
+                  key={pk.id}
+                  type="button"
+                  onClick={() => {
+                    setCategory(pk.filter.street);
+                    setPotType(pk.filter.potType ?? 'all');
+                    setPosition(pk.filter.position ?? 'all');
+                    setStackDepth(pk.filter.stackDepth ?? 'all');
+                    setTexture(pk.filter.texture ?? 'all');
+                    setActiveLeakBanner(`Study Pack: ${pk.label}`);
+                  }}
+                  className="px-2.5 py-1 rounded-full bg-[#1c2029] hover:bg-white/10 border border-white/10 text-[11px] font-bold text-slate-200 whitespace-nowrap cursor-pointer"
+                >
+                  {pk.label}
+                </button>
+              ))}
+            </div>
+
             {activeLeakBanner && (
               <div className="rounded-xl bg-rose-500/12 border border-rose-400/35 px-3 py-2 flex items-center justify-between gap-2 text-xs text-rose-200">
                 <span>{activeLeakBanner}</span>
@@ -772,6 +923,215 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({
               </div>
             )}
           </>
+        )}
+
+        {/* MODE 1B: DAILY 5-SPOT GLOBAL GTO CHALLENGE */}
+        {trainerMode === 'daily' && (
+          <div className="space-y-3">
+            <div className="rounded-3xl bg-[#1c2029] border border-white/10 overflow-hidden">
+              <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 bg-[#171b23]">
+                <div>
+                  <h2 className="text-sm sm:text-base font-black text-white flex items-center gap-1.5">
+                    <CalendarDays className="w-4 h-4 text-[#f5c430]" /> Daily 5-Spot GTO Gauntlet · {todayKey}
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Same 5 deterministic spots worldwide today · Compare scores on the global leaderboard
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 text-base">
+                  {[0, 1, 2, 3, 4].map((i) => (
+                    <span key={i}>{dailyResults[i]?.emoji ?? '⬜'}</span>
+                  ))}
+                </div>
+              </div>
+
+              {dailyResults.length >= 5 ? (
+                <div className="p-5 space-y-4 text-center">
+                  <div className="text-3xl">{dailyResults.map((r) => r.emoji).join('')}</div>
+                  <div>
+                    <div className="text-xl font-black text-white">
+                      {Math.round(
+                        (dailyResults.filter((r) => r.emoji === '🟩').length / 5) * 100,
+                      )}
+                      % GTO Accuracy
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                      Total EV Lost: -
+                      {dailyResults.reduce((a, b) => a + b.evLossBB, 0).toFixed(2)} bb across 5 spots
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pct = Math.round(
+                          (dailyResults.filter((r) => r.emoji === '🟩').length / 5) * 100,
+                        );
+                        const ev = dailyResults.reduce((a, b) => a + b.evLossBB, 0).toFixed(1);
+                        const shareText = `AlphaHoldem Daily GTO · ${todayKey}\n${dailyResults
+                          .map((r) => r.emoji)
+                          .join('')} ${pct}% · -${ev}bb EV\nhttps://alphaholdem.pages.dev`;
+                        navigator.clipboard?.writeText(shareText).then(() => {
+                          setDailyCopied(true);
+                          setTimeout(() => setDailyCopied(false), 1800);
+                        });
+                      }}
+                      className="px-4 py-2 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {dailyCopied ? <Check className="w-3.5 h-3.5" /> : <Share2 className="w-3.5 h-3.5" />}
+                      {dailyCopied ? 'Result Copied!' : 'Share Result Grid'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDailyIdx(0);
+                        setDailyResults([]);
+                        setDailyPicked(null);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-white/8 hover:bg-white/15 text-xs font-bold text-slate-200 cursor-pointer"
+                    >
+                      Replay Today
+                    </button>
+                  </div>
+                </div>
+              ) : dailyLoading || !dailySpot ? (
+                <div className="py-16 flex flex-col items-center justify-center gap-2 text-slate-400">
+                  <Loader2 className="w-6 h-6 animate-spin text-[#f5c430]" />
+                  <span className="text-xs">Loading Daily Spot #{dailyIdx + 1} / 5...</span>
+                </div>
+              ) : (
+                <div className="p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span className="font-bold text-white">
+                      Spot #{dailyIdx + 1} / 5 · {dailySpot.title}
+                    </span>
+                    <span className="text-slate-400">{dailySpot.subtitle}</span>
+                  </div>
+
+                  <div className="felt-oval rounded-2xl border border-white/12 p-3.5 flex flex-col items-center gap-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="px-3 py-0.5 rounded-full bg-black/45 border border-[#f5c430]/35 text-xs font-black text-[#f5c430] tabular-nums">
+                        Pot {formatPotChips(dailySpot.state.pot, dailySpot.state.bigBlind)}
+                      </span>
+                      {dailySpot.state.currentBet >
+                        dailySpot.state.players[dailySpot.heroSeat].streetBet && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/40 text-xs font-bold text-rose-200">
+                          Facing{' '}
+                          {formatPotChips(
+                            dailySpot.state.currentBet -
+                              dailySpot.state.players[dailySpot.heroSeat].streetBet,
+                            dailySpot.state.bigBlind,
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex gap-1.5">
+                      {[0, 1, 2, 3, 4].map((i) =>
+                        dailySpot.state.board[i] !== undefined ? (
+                          <PlayingCard
+                            key={i}
+                            card={dailySpot.state.board[i]}
+                            size="board"
+                            fourColor={fourColor}
+                            noAnimate
+                          />
+                        ) : (
+                          <PlayingCard key={i} emptySlot size="board" />
+                        ),
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <div className="flex gap-1.5">
+                        <PlayingCard
+                          card={dailySpot.state.players[dailySpot.heroSeat].holeCards![0]}
+                          size="hero"
+                          fourColor={fourColor}
+                          noAnimate
+                        />
+                        <PlayingCard
+                          card={dailySpot.state.players[dailySpot.heroSeat].holeCards![1]}
+                          size="hero"
+                          fourColor={fourColor}
+                          noAnimate
+                        />
+                      </div>
+                      <div className="text-xs text-white font-bold">
+                        Hero ({dailySpot.heroSeat === dailySpot.state.buttonSeat ? 'BTN' : 'BB'})
+                        <div className="text-slate-300 font-normal">{dailySpot.analysis.handLabel}</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {shuffledDailyCandidates.map((cand) => {
+                      const revealed = dailyPicked !== null;
+                      const isPicked = dailyPicked?.id === cand.id;
+                      return (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          disabled={revealed}
+                          onClick={() => handleDailyChoose(cand)}
+                          className={`p-3 rounded-xl border text-left cursor-pointer disabled:cursor-default ${
+                            !revealed
+                              ? 'bg-[#13161c] hover:bg-white/8 border-white/12 hover:border-[#f5c430]/50'
+                              : cand.isBest
+                                ? 'bg-emerald-500/15 border-emerald-400/60'
+                                : isPicked
+                                  ? 'bg-rose-500/15 border-rose-400/60'
+                                  : 'bg-[#13161c]/70 border-white/8 opacity-75'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-xs font-bold text-white">
+                            <span>{cand.label}</span>
+                            {revealed && (
+                              <span className="tabular-nums">
+                                {cand.evBB >= 0 ? '+' : ''}
+                                {cand.evBB.toFixed(2)}bb · {Math.round(cand.freq * 100)}%
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {dailyPicked && (
+                    <button
+                      type="button"
+                      onClick={() => setDailyIdx((i) => i + 1)}
+                      className="w-full py-2.5 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-sm flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      {dailyIdx < 4 ? `Next Daily Spot (${dailyIdx + 2}/5)` : 'See Final Score'}{' '}
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {dailyBoard.length > 0 && (
+              <div className="rounded-2xl bg-[#1c2029] border border-white/10 p-3.5 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-[#f5c430]">
+                  <Trophy className="w-3.5 h-3.5" /> Today&apos;s Global Daily Leaderboard
+                </div>
+                <div className="divide-y divide-white/6">
+                  {dailyBoard.slice(0, 10).map((row, idx) => (
+                    <div key={row.name} className="py-1.5 flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="w-5 text-slate-400 font-bold">#{idx + 1}</span>
+                        <span className="font-bold text-white">{row.name}</span>
+                        <span>{row.emojis}</span>
+                      </div>
+                      <span className="font-black text-emerald-400 tabular-nums">
+                        {row.scorePct}% (-{row.evLossBB.toFixed(1)}bb)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {/* MODE 2: FULL-HAND GTO DRILL (PREFLOP -> RIVER LIVE GRADING) */}

@@ -13,12 +13,19 @@ import {
   Trophy,
 } from 'lucide-react';
 import type { Card } from '../engine/cards';
-import type { CoachAnalysis } from '../engine/coach';
+import type { ActionGrade, CoachAnalysis } from '../engine/coach';
 import { analyzeHandContext, computeHandVsHandEquity } from '../engine/equity';
 import { getLegalActions, otherSeat, roundChips } from '../engine/game';
 import type { HandState, PlayerAction, SeatIndex } from '../engine/types';
 import { triggerHaptic } from '../utils/haptics';
 import { PlayingCard } from './PlayingCard';
+
+export interface LiveGradeToast {
+  id: number;
+  grade: ActionGrade;
+  evLossBB: number;
+  bestLabel: string;
+}
 
 interface PokerTableProps {
   hand: HandState;
@@ -33,6 +40,7 @@ interface PokerTableProps {
   canReviewHand?: boolean;
   showCoachButton?: boolean;
   liveCoachHint?: CoachAnalysis | null;
+  liveGradeToast?: LiveGradeToast | null;
   matchWinner?: SeatIndex | null;
   isSpectator?: boolean;
   turnDeadlineMs?: number | null;
@@ -67,6 +75,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   canReviewHand = false,
   showCoachButton = true,
   liveCoachHint,
+  liveGradeToast = null,
   matchWinner = null,
   isSpectator = false,
   turnDeadlineMs = null,
@@ -429,6 +438,44 @@ export const PokerTable: React.FC<PokerTableProps> = ({
 
         {/* Center Felt Table */}
         <div className="felt-oval relative mx-auto w-full max-w-2xl rounded-[40px] sm:rounded-[84px] border border-white/12 px-3 sm:px-8 py-3 sm:py-5 my-0.5 flex flex-col items-center justify-center gap-2 sm:gap-3">
+          {/* Floating Live GTO Action Grade Toast */}
+          {liveGradeToast && (
+            <div
+              key={liveGradeToast.id}
+              className={`absolute top-2 right-3 sm:right-6 z-20 px-2.5 py-1 rounded-full border text-[10px] sm:text-[11px] font-black shadow-lg flex items-center gap-1.5 animate-pot-pop ${
+                liveGradeToast.grade === 'Best'
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                  : liveGradeToast.grade === 'Good'
+                    ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                    : liveGradeToast.grade === 'Inaccuracy'
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                      : 'bg-rose-500/25 border-rose-400/55 text-rose-200'
+              }`}
+            >
+              <span>
+                {liveGradeToast.grade === 'Best'
+                  ? '✓ Best'
+                  : liveGradeToast.grade === 'Good'
+                    ? '✓ Good'
+                    : liveGradeToast.grade === 'Inaccuracy'
+                      ? '! Inaccuracy'
+                      : liveGradeToast.grade === 'Mistake'
+                        ? '✕ Mistake'
+                        : '✕ Blunder'}
+              </span>
+              {liveGradeToast.evLossBB > 0.05 && (
+                <span className="tabular-nums opacity-90">
+                  -{liveGradeToast.evLossBB.toFixed(2)}bb
+                </span>
+              )}
+              {(liveGradeToast.grade === 'Mistake' || liveGradeToast.grade === 'Blunder') && (
+                <span className="hidden sm:inline opacity-80 font-semibold">
+                  (GTO: {liveGradeToast.bestLabel})
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Top info pill */}
           <div className="flex items-center flex-wrap justify-center gap-1.5 text-[10px] sm:text-xs font-semibold text-emerald-100/75">
             <span className="px-2 py-0.5 rounded-full bg-black/30">
@@ -437,6 +484,26 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             <span className="px-2 py-0.5 rounded-full bg-black/30 tabular-nums">
               {hand.smallBlind}/{hand.bigBlind}
             </span>
+            {hand.config.bombPot && (
+              <span className="px-2 py-0.5 rounded-full bg-rose-500/30 border border-rose-400/50 text-rose-200 font-black uppercase tracking-wider">
+                💣 Bomb Pot
+              </span>
+            )}
+            {hand.config.bbAnte && !hand.config.bombPot && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/35 text-amber-200 font-bold">
+                BB Ante
+              </span>
+            )}
+            {hand.config.straddle && !hand.config.bombPot && (
+              <span className="px-2 py-0.5 rounded-full bg-purple-500/25 border border-purple-400/40 text-purple-200 font-bold">
+                2x Straddle
+              </span>
+            )}
+            {hand.config.runItTwice && (
+              <span className="px-2 py-0.5 rounded-full bg-sky-500/20 border border-sky-400/35 text-sky-200 font-bold">
+                RIT 2x
+              </span>
+            )}
             <span className="px-2 py-0.5 rounded-full bg-black/30 uppercase tracking-wider text-emerald-200">
               {isRunningOut ? 'ALL-IN RUNOUT' : hand.street}
             </span>
@@ -515,6 +582,31 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               return <PlayingCard key={`empty-${idx}`} emptySlot size="board" />;
             })}
           </div>
+
+          {/* Run It Twice — Second Independent All-In Board */}
+          {showFinalShowdown && hand.result?.secondBoard && hand.result.secondBoard.length === 5 && (
+            <div className="flex flex-col items-center gap-1 bg-black/35 border border-sky-400/30 rounded-2xl px-3 py-1.5 animate-sheet-up">
+              <div className="flex items-center gap-2 text-[10px] font-black uppercase tracking-wider text-sky-300">
+                <span>Run It Twice · Board 2</span>
+                {hand.result.runItTwiceSummary && (
+                  <span className="text-slate-300 normal-case font-semibold">
+                    {hand.result.runItTwiceSummary}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center justify-center gap-1 sm:gap-1.5">
+                {hand.result.secondBoard.map((card, idx) => (
+                  <PlayingCard
+                    key={`b2-${idx}-${card}`}
+                    card={card}
+                    size="sm"
+                    fourColor={fourColor}
+                    noAnimate
+                  />
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Live Coach Inline Hint Pill */}
           {liveCoachHint && isHeroTurn && (

@@ -29,6 +29,7 @@ import type { EloEntry } from '../net/lobbyClient';
 import type { RoomSnapshot } from '../net/protocol';
 import { generateRoomCode, HoldemRoomClient } from '../net/roomClient';
 import type { ConnectionStatus } from '../net/roomClient';
+import { playSound } from '../utils/sound';
 import { OnlineMultiTable } from './OnlineMultiTable';
 import { PokerTable } from './PokerTable';
 
@@ -71,6 +72,52 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
   const [leaderboard, setLeaderboard] = useState<EloEntry[]>([]);
   const [waitingInLobby, setWaitingInLobby] = useState(0);
   const reportedEloHandRef = useRef<number>(0);
+  const titleFlashRef = useRef<number | null>(null);
+  const origTitleRef = useRef<string>(typeof document !== 'undefined' ? document.title : 'AlphaHoldem');
+
+  const notifyQuickMatchFound = (opponentName?: string) => {
+    playSound('match', true);
+    if (typeof document !== 'undefined' && document.hidden) {
+      if (titleFlashRef.current) window.clearInterval(titleFlashRef.current);
+      const baseTitle = origTitleRef.current || 'AlphaHoldem';
+      let toggle = true;
+      document.title = '⚡ Match Found! — AlphaHoldem';
+      titleFlashRef.current = window.setInterval(() => {
+        toggle = !toggle;
+        document.title = toggle ? '⚡ Match Found! — AlphaHoldem' : baseTitle;
+      }, 900);
+      const onFocus = () => {
+        if (titleFlashRef.current) {
+          window.clearInterval(titleFlashRef.current);
+          titleFlashRef.current = null;
+        }
+        document.title = baseTitle;
+        window.removeEventListener('focus', onFocus);
+      };
+      window.addEventListener('focus', onFocus);
+
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        try {
+          new Notification('⚡ AlphaHoldem Match Found!', {
+            body: `Seated vs ${opponentName ?? 'Opponent'} (${startingBB}bb HU). Jump back to the table!`,
+            tag: 'alphaholdem-quickmatch',
+          });
+        } catch {
+          // ignore mobile browser Notification constructor restrictions
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (titleFlashRef.current) {
+        window.clearInterval(titleFlashRef.current);
+        titleFlashRef.current = null;
+        if (typeof document !== 'undefined') document.title = origTitleRef.current;
+      }
+    };
+  }, []);
 
   const [activeCode, setActiveCode] = useState<string | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>('disconnected');
@@ -159,6 +206,7 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
         if (res.matched && res.roomCode) {
           setQueuing(false);
           setQueueStatus(`Matched vs ${res.opponentName ?? 'Opponent'}!`);
+          notifyQuickMatchFound(res.opponentName);
           connectToRoom(res.roomCode, false);
         } else if (res.waitingCount !== undefined) {
           setWaitingInLobby(res.waitingCount);
@@ -179,6 +227,9 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
     }
     setQueuing(true);
     setQueueStatus('Searching for an opponent...');
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
     try {
       const res = await joinQuickMatchQueue(
         queueIdRef.current,
@@ -188,6 +239,7 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
       if (res.matched && res.roomCode) {
         setQueuing(false);
         setQueueStatus(`Matched vs ${res.opponentName ?? 'Opponent'}!`);
+        notifyQuickMatchFound(res.opponentName);
         connectToRoom(res.roomCode, true);
       } else {
         setWaitingInLobby(res.waitingCount ?? 1);

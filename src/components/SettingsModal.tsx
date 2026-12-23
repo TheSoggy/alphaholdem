@@ -404,8 +404,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Cash Game Realism Rules */}
+          <div className="rounded-2xl bg-[#13161c] border border-amber-400/20 p-3 space-y-2">
+            <div className="text-xs font-black uppercase tracking-wider text-[#f5c430]">
+              Live Cash Realism Rules
+            </div>
+            <div className="divide-y divide-white/8">
+              <ToggleRow
+                label="Run It Twice (All-In)"
+                sub="Deal two independent boards on HU all-ins and split the pot 50/50"
+                checked={draft.runItTwice}
+                onChange={(v) => setDraft({ ...draft, runItTwice: v })}
+              />
+              <ToggleRow
+                label="Big Blind Ante"
+                sub="BB posts a dead ante (0.5bb HU / 1bb 6-Max) before the flop"
+                checked={draft.bbAnte}
+                onChange={(v) => setDraft({ ...draft, bbAnte: v })}
+              />
+              <ToggleRow
+                label="Live Straddle (2x BB)"
+                sub="Adds a 2x blind straddle (BTN in HU, UTG in 6-Max)"
+                checked={draft.straddleEnabled}
+                onChange={(v) => setDraft({ ...draft, straddleEnabled: v })}
+              />
+            </div>
+            <div className="pt-1">
+              <div className="text-[11px] font-bold text-slate-300 mb-1.5">
+                Bomb Pots (5bb Ante Straight to Flop)
+              </div>
+              <div className="grid grid-cols-3 gap-1 bg-[#1c2029] p-1 rounded-xl border border-white/10">
+                {(
+                  [
+                    { val: 0, label: 'Off' },
+                    { val: 5, label: 'Every 5th' },
+                    { val: 10, label: 'Every 10th' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, bombPotEvery: opt.val })}
+                    className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      draft.bombPotEvery === opt.val
+                        ? 'bg-[#f5c430] text-[#13161c]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
           {/* Toggles */}
           <div className="divide-y divide-white/8 border-t border-white/8 pt-1">
+            <ToggleRow
+              label="Live GTO Action Grade Toast"
+              sub="Instant grade badge + EV loss tracking after every decision"
+              checked={draft.liveGradeToast}
+              onChange={(v) => setDraft({ ...draft, liveGradeToast: v })}
+            />
             <ToggleRow
               label="Mixed-Strategy RNG Pill"
               sub="Auto-rolls 1–100 on every decision to execute mixed GTO frequencies"

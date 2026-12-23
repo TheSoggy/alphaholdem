@@ -118,6 +118,44 @@ export function createHand(options: {
   let pot = 0;
   let actionId = 1;
 
+  // Optional Bomb Pot mode: both players post 5bb ante and skip straight to the Flop!
+  if (config.bombPot && startStacks[0] > bb * 2 && startStacks[1] > bb * 2) {
+    const anteAmt = roundChips(bb * 5);
+    for (const seat of [sbSeat, bbSeat] as const) {
+      const pl = players[seat];
+      const paid = Math.min(anteAmt, pl.stack);
+      pl.stack = roundChips(pl.stack - paid);
+      pl.handBet = roundChips(pl.handBet + paid);
+      if (pl.stack === 0) pl.allIn = true;
+      pl.lastActionLabel = '💣 Bomb';
+      pot = roundChips(pot + paid);
+    }
+    deck.pop(); // burn
+    const flop = [deck.pop()!, deck.pop()!, deck.pop()!];
+    const bombState: HandState = {
+      handNumber,
+      config,
+      smallBlind: sb,
+      bigBlind: bb,
+      buttonSeat,
+      street: 'flop',
+      deck,
+      board: flop,
+      pot,
+      currentBet: 0,
+      lastRaiseSize: bb,
+      toAct: bbSeat, // OOP acts first postflop
+      players,
+      actions,
+      result: null,
+      startingStacks: startStacks,
+    };
+    if (players[0].allIn || players[1].allIn) {
+      return finishAllInRunout(bombState);
+    }
+    return bombState;
+  }
+
   // Post Small Blind (Button in Heads-Up)
   const sbPlayer = players[sbSeat];
   const sbPosted = Math.min(sb, sbPlayer.stack);
@@ -139,7 +177,7 @@ export function createHand(options: {
     timestamp: Date.now(),
   });
 
-  // Post Big Blind
+  // Post Big Blind (+ optional BB Ante dead into pot)
   const bbPlayer = players[bbSeat];
   const bbPosted = Math.min(bb, bbPlayer.stack);
   bbPlayer.stack = roundChips(bbPlayer.stack - bbPosted);
@@ -148,6 +186,16 @@ export function createHand(options: {
   if (bbPlayer.stack === 0) bbPlayer.allIn = true;
   bbPlayer.lastActionLabel = bbPlayer.allIn ? 'All-In BB' : 'BB';
   pot = roundChips(pot + bbPosted);
+
+  if (config.bbAnte && bbPlayer.stack > 0) {
+    const antePaid = roundChips(Math.min(bb * 0.5, bbPlayer.stack));
+    bbPlayer.stack = roundChips(bbPlayer.stack - antePaid);
+    bbPlayer.handBet = roundChips(bbPlayer.handBet + antePaid);
+    pot = roundChips(pot + antePaid);
+    if (bbPlayer.stack === 0) bbPlayer.allIn = true;
+    bbPlayer.lastActionLabel = 'BB+Ante';
+  }
+
   actions.push({
     id: actionId++,
     street: 'preflop',
@@ -159,6 +207,19 @@ export function createHand(options: {
     stackAfter: bbPlayer.stack,
     timestamp: Date.now(),
   });
+
+  // Optional Live Straddle (2x BB posted by BTN in HU, shifting preflop action to BB!)
+  let preToAct: SeatIndex = sbSeat;
+  if (config.straddle && !sbPlayer.allIn && sbPlayer.stack >= bb * 1.5) {
+    const straddleAdd = roundChips(Math.min(bb * 2 - sbPlayer.streetBet, sbPlayer.stack));
+    sbPlayer.stack = roundChips(sbPlayer.stack - straddleAdd);
+    sbPlayer.streetBet = roundChips(sbPlayer.streetBet + straddleAdd);
+    sbPlayer.handBet = roundChips(sbPlayer.handBet + straddleAdd);
+    pot = roundChips(pot + straddleAdd);
+    sbPlayer.lastActionLabel = 'Straddle 2x';
+    if (sbPlayer.stack === 0) sbPlayer.allIn = true;
+    preToAct = bbSeat;
+  }
 
   const currentBet = Math.max(sbPlayer.streetBet, bbPlayer.streetBet);
 
@@ -174,7 +235,7 @@ export function createHand(options: {
     pot,
     currentBet,
     lastRaiseSize: bb,
-    toAct: sbSeat, // In HU, Button (SB) acts first preflop
+    toAct: preToAct,
     players,
     actions,
     result: null,
@@ -401,6 +462,93 @@ function dealNextStreet(state: HandState): void {
 
 function finishAllInRunout(state: HandState): HandState {
   refundUncalledBet(state);
+  const startBoard = [...state.board];
+  const need = 5 - startBoard.length;
+
+  // Run It Twice: deal 2 independent remaining boards and split pot 50/50 across both runouts!
+  if (state.config.runItTwice && need > 0 && state.deck.length >= need * 2 + 2) {
+    const board1 = [...startBoard];
+    while (board1.length < 5) {
+      if (board1.length === 0) {
+        state.deck.pop();
+        board1.push(state.deck.pop()!, state.deck.pop()!, state.deck.pop()!);
+      } else {
+        state.deck.pop();
+        board1.push(state.deck.pop()!);
+      }
+    }
+    const board2 = [...startBoard];
+    while (board2.length < 5) {
+      board2.push(state.deck.pop()!);
+    }
+
+    state.board = board1;
+    const p0 = state.players[0];
+    const p1 = state.players[1];
+    const eval0A = evaluateHand([...p0.holeCards!, ...board1]);
+    const eval1A = evaluateHand([...p1.holeCards!, ...board1]);
+    const eval0B = evaluateHand([...p0.holeCards!, ...board2]);
+    const eval1B = evaluateHand([...p1.holeCards!, ...board2]);
+
+    const halfA = roundChips(state.pot / 2);
+    const halfB = roundChips(state.pot - halfA);
+    const payouts: [number, number] = [0, 0];
+
+    let labelA = 'Split';
+    if (eval0A.score > eval1A.score) {
+      payouts[0] = roundChips(payouts[0] + halfA);
+      labelA = `${p0.name} (${eval0A.label})`;
+    } else if (eval1A.score > eval0A.score) {
+      payouts[1] = roundChips(payouts[1] + halfA);
+      labelA = `${p1.name} (${eval1A.label})`;
+    } else {
+      const h = roundChips(halfA / 2);
+      payouts[0] = roundChips(payouts[0] + h);
+      payouts[1] = roundChips(payouts[1] + roundChips(halfA - h));
+    }
+
+    let labelB = 'Split';
+    if (eval0B.score > eval1B.score) {
+      payouts[0] = roundChips(payouts[0] + halfB);
+      labelB = `${p0.name} (${eval0B.label})`;
+    } else if (eval1B.score > eval0B.score) {
+      payouts[1] = roundChips(payouts[1] + halfB);
+      labelB = `${p1.name} (${eval1B.label})`;
+    } else {
+      const h = roundChips(halfB / 2);
+      payouts[0] = roundChips(payouts[0] + h);
+      payouts[1] = roundChips(payouts[1] + roundChips(halfB - h));
+    }
+
+    p0.stack = roundChips(p0.stack + payouts[0]);
+    p1.stack = roundChips(p1.stack + payouts[1]);
+    const netChips: [number, number] = [
+      roundChips(payouts[0] - p0.handBet),
+      roundChips(payouts[1] - p1.handBet),
+    ];
+    const winners: SeatIndex[] =
+      payouts[0] > payouts[1] ? [0] : payouts[1] > payouts[0] ? [1] : [0, 1];
+    const summary =
+      winners.length === 2
+        ? `Run It Twice: Chopped Pot (${labelA} / ${labelB})`
+        : `Run It Twice: ${state.players[winners[0]].name} sweeps ${formatPotChips(state.pot, state.bigBlind)}!`;
+
+    state.street = 'showdown';
+    state.toAct = null;
+    state.result = {
+      winners,
+      payouts,
+      netChips,
+      reason: 'showdown',
+      evaluations: [eval0A, eval1A],
+      winningCards: eval0A.score >= eval1A.score ? eval0A.bestFive : eval1A.bestFive,
+      summary,
+      secondBoard: board2,
+      runItTwiceSummary: `Run 1: ${labelA} · Run 2: ${labelB}`,
+    };
+    return state;
+  }
+
   while (state.board.length < 5) {
     if (state.board.length === 0) {
       state.deck.pop();

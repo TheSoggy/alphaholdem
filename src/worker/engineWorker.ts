@@ -5,11 +5,12 @@ import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
 import { ensureModelForDepth, ensureModelsLoaded, getLoadedModelTags } from '../engine/nn';
 import { computeRunoutHeatmap } from '../engine/runouts';
-import type { RunoutHeatmapResult } from '../engine/runouts';
+import type { RunoutHeatmapMode, RunoutHeatmapResult } from '../engine/runouts';
 import { generateTrainingSpot } from '../engine/spots';
 import type { SpotCategory, SpotFilter, TrainingSpot } from '../engine/spots';
 import { solvePostflopSubgame } from '../engine/subgameCfr';
 import type { SubgameSolution, SubgameSolveRequest } from '../engine/subgameCfr';
+import { ensureWasmCfrLoaded } from '../engine/wasmCfr';
 import type {
   BotDifficulty,
   HandState,
@@ -59,6 +60,7 @@ export type WorkerRequest =
       type: 'runout_heatmap';
       state: HandState;
       heroSeat: SeatIndex;
+      mode?: RunoutHeatmapMode;
     };
 
 export interface HandAuditItem {
@@ -83,8 +85,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   try {
     if (req.type === 'init_models') {
-      // Load 100bb eagerly on startup; 25bb/50bb/200bb load lazily on demand to cut mobile boot bandwidth by 75%
-      const loaded = await ensureModelsLoaded(req.baseUrl, ['100bb']);
+      // Load 100bb eagerly on startup + native WASM CFR+ kernel (~2.2 KB) in parallel!
+      const wasmBase = req.baseUrl.replace(/\/models\/?$/, '/wasm');
+      const [loaded] = await Promise.all([
+        ensureModelsLoaded(req.baseUrl, ['100bb']),
+        ensureWasmCfrLoaded(wasmBase),
+      ]);
       const res: WorkerResponse = { id: req.id, ok: true, type: 'init_models', loaded };
       self.postMessage(res);
       return;
@@ -125,7 +131,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const res: WorkerResponse = { id: req.id, ok: true, type: 'solve_subgame', solution };
       self.postMessage(res);
     } else if (req.type === 'runout_heatmap') {
-      const heatmap = computeRunoutHeatmap(req.state, req.heroSeat);
+      const heatmap = computeRunoutHeatmap(req.state, req.heroSeat, req.mode ?? 'hero');
       const res: WorkerResponse = { id: req.id, ok: true, type: 'runout_heatmap', heatmap };
       self.postMessage(res);
     } else if (req.type === 'audit_hand') {

@@ -218,6 +218,37 @@ export const StatsModal: React.FC<StatsModalProps> = ({
                 ))}
               </div>
 
+              {/* GTO Score & EV Loss by Street */}
+              {(stats.gtoDecisions ?? 0) > 0 && (
+                <div className="rounded-xl bg-[#13161c] border border-sky-400/25 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                      Live GTO Score ({stats.gtoDecisions} graded decisions)
+                    </span>
+                    <span className="text-sm font-black text-emerald-400 tabular-nums">
+                      {Math.round(((stats.gtoOptimal ?? 0) / Math.max(1, stats.gtoDecisions ?? 1)) * 100)} / 100
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5 text-center">
+                    {(['preflop', 'flop', 'turn', 'river'] as const).map((st) => {
+                      const loss = stats.evLossByStreet?.[st] ?? 0;
+                      return (
+                        <div key={st} className="rounded-lg bg-white/5 p-1.5">
+                          <div className="text-[9px] uppercase font-bold text-slate-400">{st}</div>
+                          <div
+                            className={`text-xs font-black tabular-nums mt-0.5 ${
+                              loss > 2 ? 'text-rose-400' : loss > 0.5 ? 'text-amber-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            -{loss.toFixed(1)}bb
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Positional & Pot-Type P&L Breakdown */}
               <div className="rounded-xl bg-[#13161c] border border-white/8 p-3 space-y-1.5">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">

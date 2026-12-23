@@ -8,6 +8,7 @@ import { ALL_HAND_CLASSES, createRng, expandHandClass, handClassOf, suitOf } fro
 import { analyzeHandContext } from './equity';
 import { evaluateCardsFast } from './evaluator';
 import { closestStackDepth, getSpotMatrix } from './ranges';
+import { isWasmCfrReady, runWasmCfrKernel } from './wasmCfr';
 
 export type NodeLockMode = 'nash' | 'villain_fold' | 'villain_bluff';
 
@@ -70,6 +71,18 @@ export interface BucketBreakdown {
   avgEvBB: number;
 }
 
+export interface EquityCurvePoint {
+  pct: number; // 0..100 percentile of range (weakest -> strongest)
+  heroEq: number; // 0..100
+  villainEq: number; // 0..100
+}
+
+export interface HitDistributionRow {
+  label: string;
+  heroPct: number;
+  villainPct: number;
+}
+
 export interface SubgameSolution {
   actionLabels: string[];
   actionTypes: ('fold' | 'passive' | 'small' | 'big' | 'all_in')[];
@@ -91,12 +104,17 @@ export interface SubgameSolution {
   villainRangeWeights: Record<string, number>;
   /** Hand bucket strategy breakdown */
   buckets: BucketBreakdown[];
+  /** Flopzilla-style cumulative equity curve (21 percentile points 0..100%) */
+  equityCurve: EquityCurvePoint[];
+  /** Flopzilla-style side-by-side board hit distribution */
+  hitBreakdown: HitDistributionRow[];
   /** Range vs Range diagnostics */
   heroRangeEquityPct: number;
   villainRangeEquityPct: number;
   heroNutSharePct: number;
   villainNutSharePct: number;
   /** Solver metadata */
+  engine: 'wasm' | 'ts';
   iterations: number;
   solveMs: number;
   nodeLockSummary: string;
@@ -378,7 +396,8 @@ function regretMatch(regrets: Float32Array, offset: number, n: number, out: Floa
 export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const { heroCards, board, heroIsBtn, effStackBB, potBB, facingBetBB, nodeLock } = req;
-  const iterations = req.iterations ?? 140;
+  // When native WASM kernel is loaded, run 4x deeper iterations (600+) effortlessly!
+  const iterations = req.iterations ?? (isWasmCfrReady() ? 600 : 150);
 
   const defaults = getDefaultPostflopRanges(
     heroIsBtn,
@@ -522,9 +541,35 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
   const tmpA = new Float32Array(numHeroActs);
 
   // Final action EV tracker (last iteration's average EVs)
-  const hLastQ = new Float32Array(H * numHeroActs);
+  let hLastQ = new Float32Array(H * numHeroActs);
+  let usedEngine: 'wasm' | 'ts' = 'ts';
 
-  for (let it = 1; it <= iterations; it++) {
+  // Fast path: Native WebAssembly Discounted CFR+ kernel!
+  // Only OOP checking allows Villain (IP) to stab; IP checking closes the street (100% equity realization).
+  const villainCanStab = !facingBet && !heroIsBtn;
+  const wasmOut = runWasmCfrKernel({
+    H,
+    V,
+    numHeroActs,
+    numBetActs,
+    facingBet,
+    villainCanStab,
+    iterations,
+    P,
+    F: facingBetBB,
+    stabSize,
+    eqMat,
+    hW,
+    vW,
+    betSizes,
+    lockedVilFoldMask,
+  });
+
+  if (wasmOut) {
+    hStratSum.set(wasmOut.hStratSum);
+    hLastQ.set(wasmOut.hLastQ);
+    usedEngine = 'wasm';
+  } else for (let it = 1; it <= iterations; it++) {
     // 1) Compute current regret-matched strategies
     for (let i = 0; i < H; i++) {
       regretMatch(hReg, i * numHeroActs, numHeroActs, tmpA);
@@ -542,7 +587,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
       }
     }
 
-    if (!facingBet) {
+    if (villainCanStab) {
       for (let j = 0; j < V; j++) {
         regretMatch(vStabReg, j * 2, 2, tmp2);
         vStabProb[j] = tmp2[1];
@@ -573,7 +618,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
           const eq = eqMat[rowOff + j];
           const vs = vStabProb[j];
           evCheck += wj * (1 - vs) * (P * eq);
-          const callPay = (P + stabSize) * eq - stabSize;
+          const callPay = (P + 2 * stabSize) * eq - stabSize;
           evCheck += wj * vs * (hCall * callPay);
           evCallVsStab += wj * vs * callPay;
           stabReachW += wj * vs;
@@ -587,7 +632,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
           hVsStabReg[i * 2 + 1] = Math.max(0, hVsStabReg[i * 2 + 1] + (evCallVsStab - vNode));
         }
 
-        // Actions 1..k: Bet b -> Villain folds (+P) or calls ((P + b)*eq - b)
+        // Actions 1..k: Bet b -> Villain folds (+P) or calls ((P + 2*b)*eq - b)
         for (let bIdx = 0; bIdx < numBetActs; bIdx++) {
           const b = betSizes[bIdx];
           let evBet = 0;
@@ -596,7 +641,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
             const wj = vW[j];
             const vc = vBetCall[vOff + j];
             const eq = eqMat[rowOff + j];
-            evBet += wj * ((1 - vc) * P + vc * ((P + b) * eq - b));
+            evBet += wj * ((1 - vc) * P + vc * ((P + 2 * b) * eq - b));
           }
           q[1 + bIdx] = evBet;
         }
@@ -645,7 +690,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
         const b = betSizes[bIdx];
         const heroAct = firstBetActIdx + bIdx;
         const vAdd = facingBet ? Math.max(0, b - facingBetBB) : b;
-        const callPot = facingBet ? P + b + vAdd : P + b;
+        const callPot = P + b + vAdd;
 
         for (let j = 0; j < V; j++) {
           let evVilCall = 0;
@@ -668,7 +713,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
       }
     }
 
-    if (!facingBet) {
+    if (villainCanStab) {
       for (let j = 0; j < V; j++) {
         let evVilCheck = 0;
         let evVilStab = 0;
@@ -678,7 +723,7 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
           const vilEq = 1 - eqMat[i * V + j];
           const hc = hVsStabCall[i];
           evVilCheck += wi * (P * vilEq);
-          evVilStab += wi * ((1 - hc) * P + hc * ((P + stabSize) * vilEq - stabSize));
+          evVilStab += wi * ((1 - hc) * P + hc * ((P + 2 * stabSize) * vilEq - stabSize));
         }
         const vs = vStabProb[j];
         const vNode = (1 - vs) * evVilCheck + vs * evVilStab;
@@ -836,6 +881,78 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
     }
   }
 
+  // Compute Flopzilla-style Cumulative Equity Distribution Curve (21 points: 0%, 5%, ..., 100%)
+  const buildCurve = (eqArr: Float32Array, wArr: Float32Array): number[] => {
+    const pairs = Array.from({ length: eqArr.length }, (_, idx) => ({
+      eq: eqArr[idx],
+      w: wArr[idx],
+    })).sort((a, b) => a.eq - b.eq);
+    const out: number[] = [];
+    let cum = 0;
+    let pIdx = 0;
+    for (let step = 0; step <= 20; step++) {
+      const target = step / 20;
+      while (pIdx < pairs.length - 1 && cum + pairs[pIdx].w < target) {
+        cum += pairs[pIdx].w;
+        pIdx++;
+      }
+      out.push(Math.round((pairs[pIdx]?.eq ?? 0.5) * 1000) / 10);
+    }
+    return out;
+  };
+  const hCurve = buildCurve(hEq, hW);
+  const vCurve = buildCurve(vEq, vW);
+  const equityCurve: EquityCurvePoint[] = Array.from({ length: 21 }, (_, idx) => ({
+    pct: idx * 5,
+    heroEq: hCurve[idx],
+    villainEq: vCurve[idx],
+  }));
+
+  // Compute Flopzilla-style side-by-side Board Hit Distribution
+  const hitCats = [
+    'Straight / Flush+',
+    'Two Pair / Trips',
+    'Top Pair / Overpair',
+    'Mid / Weak Pair',
+    'Flush Draw',
+    'Straight Draw',
+    'Air / High Card',
+  ] as const;
+  const classifyHit = (hole: [Card, Card]): (typeof hitCats)[number] => {
+    const ctx = analyzeHandContext(hole, board);
+    if (ctx.category >= 4) return 'Straight / Flush+';
+    if (ctx.category === 2 || ctx.category === 3) return 'Two Pair / Trips';
+    if (ctx.madeTier === 'strong_pair') return 'Top Pair / Overpair';
+    if (ctx.madeTier === 'medium_pair' || ctx.madeTier === 'weak_pair') return 'Mid / Weak Pair';
+    if (
+      board.length < 5 &&
+      (ctx.drawType === 'flush_draw' ||
+        ctx.drawType === 'nut_flush_draw' ||
+        ctx.drawType === 'combo_draw')
+    ) {
+      return 'Flush Draw';
+    }
+    if (board.length < 5 && (ctx.drawType === 'oesd' || ctx.drawType === 'gutshot')) {
+      return 'Straight Draw';
+    }
+    return 'Air / High Card';
+  };
+  const hHitMap = new Map<string, number>();
+  const vHitMap = new Map<string, number>();
+  for (let i = 0; i < H; i++) {
+    const k = classifyHit(heroCombos[i].cards);
+    hHitMap.set(k, (hHitMap.get(k) ?? 0) + hW[i]);
+  }
+  for (let j = 0; j < V; j++) {
+    const k = classifyHit(vilCombos[j].cards);
+    vHitMap.set(k, (vHitMap.get(k) ?? 0) + vW[j]);
+  }
+  const hitBreakdown: HitDistributionRow[] = hitCats.map((label) => ({
+    label,
+    heroPct: Math.round((hHitMap.get(label) ?? 0) * 1000) / 10,
+    villainPct: Math.round((vHitMap.get(label) ?? 0) * 1000) / 10,
+  }));
+
   return {
     actionLabels,
     actionTypes,
@@ -850,10 +967,13 @@ export function solvePostflopSubgame(req: SubgameSolveRequest): SubgameSolution 
     heroRangeWeights: heroRangeWeightsOut,
     villainRangeWeights: villainRangeWeightsOut,
     buckets,
+    equityCurve,
+    hitBreakdown,
     heroRangeEquityPct: Math.round(heroRangeEq * 1000) / 10,
     villainRangeEquityPct: Math.round((1 - heroRangeEq) * 1000) / 10,
     heroNutSharePct: Math.round(heroNuts * 100),
     villainNutSharePct: Math.round(vilNuts * 100),
+    engine: usedEngine,
     iterations,
     solveMs,
     nodeLockSummary,

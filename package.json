@@ -8,6 +8,7 @@
     "dev:ws": "node server/devWsServer.mjs",
     "dev:all": "node scripts/dev-all.mjs",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "node scripts/build-wasm.mjs",
     "preview": "vite preview --host",
     "test": "vitest run",
     "train:100bb": "cd training/python && uv run python train.py --depth 100 --resume --iters 16 --traversals 7000 --branch 2 --epochs 4 --gate-every 4 --arena-pairs 1000",
@@ -41,6 +42,7 @@
     "typescript": "^5.7.3",
     "vite": "^6.2.0",
     "vitest": "^3.0.5",
+    "wabt": "^1.0.39",
     "ws": "^8.18.0"
   }
 }
