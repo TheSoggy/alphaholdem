@@ -201,11 +201,11 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
         : FIXED_ARCHETYPE_PROFILES[villainType];
 
     Promise.all([
-      engineClient.analyzeSpot(state, 0, { iterations: 500, mode: 'gto' }),
+      engineClient.analyzeSpot(state, 0, { iterations: 25000, mode: 'gto' }),
       villainType === 'gto'
         ? Promise.resolve(null)
         : engineClient.analyzeSpot(state, 0, {
-            iterations: 500,
+            iterations: 25000,
             mode: 'exploitative',
             villainProfile: targetProfile,
           }),
@@ -600,6 +600,11 @@ export const SpotLab: React.FC<SpotLabProps> = ({ fourColor, heroProfile }) => {
                     <div className="text-[10px] text-slate-400 font-semibold">Equity</div>
                     <div className="text-sm font-black text-emerald-400 tabular-nums">
                       {activeAnalysis.equityPct.toFixed(1)}%
+                    </div>
+                    <div className="text-[9px] text-slate-500 tabular-nums">
+                      {activeAnalysis.equityExact
+                        ? `Exact · ${activeAnalysis.equitySamples.toLocaleString()}`
+                        : `${(activeAnalysis.equitySamples / 1000).toFixed(0)}k hands`}
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#13161c] border border-white/8 p-2 text-center">

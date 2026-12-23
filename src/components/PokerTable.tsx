@@ -29,6 +29,7 @@ interface PokerTableProps {
   showCoachButton?: boolean;
   liveCoachHint?: CoachAnalysis | null;
   matchWinner?: SeatIndex | null;
+  isSpectator?: boolean;
   turnDeadlineMs?: number | null;
   rabbitCards?: Card[] | null;
   extraPostHandActions?: React.ReactNode;
@@ -59,6 +60,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   showCoachButton = true,
   liveCoachHint,
   matchWinner = null,
+  isSpectator = false,
   turnDeadlineMs = null,
   rabbitCards = null,
   extraPostHandActions,
@@ -71,7 +73,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   const villainSeat = otherSeat(heroSeat);
   const hero = hand.players[heroSeat];
   const villain = hand.players[villainSeat];
-  const isHeroTurn = !hand.result && hand.toAct === heroSeat;
+  const isHeroTurn = !isSpectator && !hand.result && hand.toAct === heroSeat;
   const legal = useMemo(() => getLegalActions(hand, heroSeat), [hand, heroSeat]);
   const bb = hand.bigBlind;
 
@@ -132,7 +134,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     ) {
       return null;
     }
-    const [hEq, vEq] = computeHandVsHandEquity(hero.holeCards, villain.holeCards, visibleBoard, 600);
+    const [hEq, vEq] = computeHandVsHandEquity(hero.holeCards, villain.holeCards, visibleBoard, 10000);
     return { heroPct: Math.round(hEq * 100), villainPct: Math.round(vEq * 100) };
   }, [hand, hero.holeCards, villain.holeCards, visibleBoard, isRunningOut, revealCount]);
 
@@ -631,7 +633,11 @@ export const PokerTable: React.FC<PokerTableProps> = ({
 
       {/* Bottom Ergonomic Action Bar */}
       <div className="shrink-0 pt-1 pb-0.5">
-        {hand.result ? (
+        {isSpectator ? (
+          <div className="max-w-xl mx-auto rounded-xl bg-[#1c2029] border border-amber-400/35 px-3 py-2.5 text-center text-xs font-semibold text-amber-200">
+            Spectating — both seats are occupied (hole cards stay hidden until showdown).
+          </div>
+        ) : hand.result ? (
           <div className="flex items-center gap-2 max-w-xl mx-auto">
             {isRunningOut ? (
               <button

@@ -117,6 +117,9 @@ export class HoldemRoomCore {
     for (let s = 0; s < 2; s++) {
       const existing = this.seats[s as SeatIndex];
       if (existing && existing.token === msg.token) {
+        if (existing.id !== peerId) {
+          this.peers.delete(existing.id);
+        }
         existing.id = peerId;
         existing.name = cleanName;
         existing.connected = true;
@@ -128,11 +131,12 @@ export class HoldemRoomCore {
     }
 
     let assignedSeat: SeatIndex | null = null;
-    if (msg.preferredSeat !== undefined && !this.seats[msg.preferredSeat]) {
+    const isSeatOpen = (s: SeatIndex) => !this.seats[s] || !this.seats[s]!.connected;
+    if (msg.preferredSeat !== undefined && isSeatOpen(msg.preferredSeat)) {
       assignedSeat = msg.preferredSeat;
-    } else if (!this.seats[0]) {
+    } else if (isSeatOpen(0)) {
       assignedSeat = 0;
-    } else if (!this.seats[1]) {
+    } else if (isSeatOpen(1)) {
       assignedSeat = 1;
     }
 
@@ -147,6 +151,7 @@ export class HoldemRoomCore {
 
     if (assignedSeat !== null) {
       this.seats[assignedSeat] = session;
+      if (this.hand) this.hand.players[assignedSeat].name = cleanName;
       this.pushSystemChat(`${cleanName} joined Seat ${assignedSeat + 1}.`);
       if (this.seats[0] && this.seats[1] && !this.hand) {
         this.dealNewHand();
@@ -161,9 +166,12 @@ export class HoldemRoomCore {
   handleDisconnect(peerId: string): void {
     const peer = this.peers.get(peerId);
     if (!peer) return;
-    peer.connected = false;
     this.peers.delete(peerId);
-    this.pushSystemChat(`${peer.name} disconnected.`);
+    // Only mark seat disconnected if this socket is still the active owner of that seat
+    if (peer.id === peerId) {
+      peer.connected = false;
+      this.pushSystemChat(`${peer.name} disconnected.`);
+    }
   }
 
   handleMessage(

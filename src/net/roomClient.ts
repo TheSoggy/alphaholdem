@@ -12,20 +12,15 @@ export function generateRoomCode(): string {
   return code;
 }
 
+let TAB_SESSION_TOKEN: string | null = null;
+
 export function getOrCreateSessionToken(): string {
-  try {
-    const key = 'alphaholdem_session_token';
-    const existing = sessionStorage.getItem(key);
-    if (existing) return existing;
-    const token =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? crypto.randomUUID()
-        : `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    sessionStorage.setItem(key, token);
-    return token;
-  } catch {
-    return `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  }
+  if (TAB_SESSION_TOKEN) return TAB_SESSION_TOKEN;
+  TAB_SESSION_TOKEN =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  return TAB_SESSION_TOKEN;
 }
 
 export function buildRoomWsUrl(roomCode: string): string {

@@ -56,6 +56,7 @@ export interface EquityResult {
   winPct: number;
   tiePct: number;
   samples: number;
+  exact: boolean;
 }
 
 export function analyzeBoard(board: readonly Card[]): BoardTexture {
@@ -431,13 +432,14 @@ export function estimateVillainRange(
 }
 
 /**
- * Exact (on 5-card river) or deterministic seeded Monte Carlo equity of `hole` vs a range map on `board`.
+ * Exact (on 5-card River & 4-card Turn) or high-sample deterministic Monte Carlo equity
+ * of `hole` vs a weighted villain range on `board`.
  */
 export function computeEquityVsRange(
   hole: readonly [Card, Card],
   board: readonly Card[],
   rangeWeights: Record<string, number>,
-  iterations = 1000,
+  iterations = 20000,
   rng?: () => number,
 ): EquityResult {
   const dead = new Uint8Array(52);
@@ -464,7 +466,7 @@ export function computeEquityVsRange(
   }
 
   if (combos.length === 0) {
-    return { equity: 0.5, winPct: 50, tiePct: 0, samples: 0 };
+    return { equity: 0.5, winPct: 50, tiePct: 0, samples: 0, exact: true };
   }
 
   const heroSeven = new Array<Card>(7);
@@ -476,7 +478,13 @@ export function computeEquityVsRange(
     vilSeven[2 + i] = board[i];
   }
 
-  // Exact enumeration on 5-card river (<= 990 combos, < 0.25ms, 0% Monte Carlo noise!)
+  // Remaining deck cards (excluding hero + known board)
+  const baseRemaining: Card[] = [];
+  for (let c = 0; c < 52; c++) {
+    if (!dead[c]) baseRemaining.push(c);
+  }
+
+  // 1) Exact enumeration on 5-card river (<= 990 combos, ~1 ms, 0% noise)
   if (board.length === 5) {
     const hs = evaluateCardsFast(heroSeven);
     let winW = 0;
@@ -494,10 +502,46 @@ export function computeEquityVsRange(
       winPct: (winW / totalW) * 100,
       tiePct: (tieW / totalW) * 100,
       samples: combos.length,
+      exact: true,
     };
   }
 
-  // Deterministic seed hashed from hole + board + range weight sum so toggling UI never jitters!
+  // 2) Exact enumeration on 4-card turn (<= 43,560 combo×river pairs, ~18 ms, 0% noise!)
+  if (board.length === 4) {
+    let winW = 0;
+    let tieW = 0;
+    let denomW = 0;
+    let evalCount = 0;
+    for (let rIdx = 0; rIdx < baseRemaining.length; rIdx++) {
+      const riverCard = baseRemaining[rIdx];
+      heroSeven[6] = riverCard;
+      vilSeven[6] = riverCard;
+      const hs = evaluateCardsFast(heroSeven);
+      for (let i = 0; i < combos.length; i++) {
+        const v0 = combos[i][0];
+        const v1 = combos[i][1];
+        if (v0 === riverCard || v1 === riverCard) continue;
+        vilSeven[0] = v0;
+        vilSeven[1] = v1;
+        const vs = evaluateCardsFast(vilSeven);
+        const w = comboWeights[i];
+        denomW += w;
+        evalCount++;
+        if (hs > vs) winW += w;
+        else if (hs === vs) tieW += w;
+      }
+    }
+    const equity = denomW > 0 ? (winW + tieW * 0.5) / denomW : 0.5;
+    return {
+      equity,
+      winPct: denomW > 0 ? (winW / denomW) * 100 : 50,
+      tiePct: denomW > 0 ? (tieW / denomW) * 100 : 0,
+      samples: evalCount,
+      exact: true,
+    };
+  }
+
+  // 3) High-sample deterministic seeded MC on Flop & Preflop (20,000+ hands, ~10-15 ms)
   let rand = rng;
   if (!rand) {
     let h = 2166136261 >>> 0;
@@ -511,18 +555,11 @@ export function computeEquityVsRange(
     rand = createRng(h);
   }
 
-  // Remaining deck cards (excluding hero + known board)
-  const baseRemaining: Card[] = [];
-  for (let c = 0; c < 52; c++) {
-    if (!dead[c]) baseRemaining.push(c);
-  }
   const needBoard = 5 - board.length;
-
   let wins = 0;
   let ties = 0;
 
   for (let iter = 0; iter < iterations; iter++) {
-    // Binary search weighted villain combo
     const target = rand() * totalW;
     let lo = 0;
     let hi = cumWeights.length - 1;
@@ -535,7 +572,6 @@ export function computeEquityVsRange(
     vilSeven[0] = v0;
     vilSeven[1] = v1;
 
-    // Sample missing runout cards avoiding v0, v1
     if (needBoard > 0) {
       let picked = 0;
       const chosen: Card[] = [];
@@ -569,18 +605,19 @@ export function computeEquityVsRange(
     winPct: (wins / iterations) * 100,
     tiePct: (ties / iterations) * 100,
     samples: iterations,
+    exact: false,
   };
 }
 
 /**
- * Exact/MC hand-vs-hand equity (used during all-in runouts & showdown displays).
+ * Exact (on Flop, Turn, River) or 10,000-hand deterministic preflop hand-vs-hand equity.
  */
 export function computeHandVsHandEquity(
   holeA: readonly [Card, Card],
   holeB: readonly [Card, Card],
   board: readonly Card[],
-  iterations = 800,
-  rng: () => number = Math.random,
+  iterations = 10000,
+  rng?: () => number,
 ): [number, number] {
   if (board.length === 5) {
     const sa = evaluateCardsFast([...holeA, ...board]);
@@ -599,15 +636,60 @@ export function computeHandVsHandEquity(
   const rem: Card[] = [];
   for (let c = 0; c < 52; c++) if (!dead[c]) rem.push(c);
 
-  const need = 5 - board.length;
   const sevenA = [holeA[0], holeA[1], ...board, 0, 0, 0, 0, 0].slice(0, 7);
   const sevenB = [holeB[0], holeB[1], ...board, 0, 0, 0, 0, 0].slice(0, 7);
 
+  // Exact turn enumeration (44 river cards)
+  if (board.length === 4) {
+    let eqA = 0;
+    for (let i = 0; i < rem.length; i++) {
+      sevenA[6] = rem[i];
+      sevenB[6] = rem[i];
+      const sa = evaluateCardsFast(sevenA);
+      const sb = evaluateCardsFast(sevenB);
+      if (sa > sb) eqA += 1;
+      else if (sa === sb) eqA += 0.5;
+    }
+    const a = eqA / rem.length;
+    return [a, 1 - a];
+  }
+
+  // Exact flop enumeration (990 turn×river pairs)
+  if (board.length === 3) {
+    let eqA = 0;
+    let total = 0;
+    for (let i = 0; i < rem.length; i++) {
+      sevenA[5] = rem[i];
+      sevenB[5] = rem[i];
+      for (let j = i + 1; j < rem.length; j++) {
+        sevenA[6] = rem[j];
+        sevenB[6] = rem[j];
+        const sa = evaluateCardsFast(sevenA);
+        const sb = evaluateCardsFast(sevenB);
+        if (sa > sb) eqA += 1;
+        else if (sa === sb) eqA += 0.5;
+        total++;
+      }
+    }
+    const a = eqA / total;
+    return [a, 1 - a];
+  }
+
+  // Preflop: deterministic high-sample MC
+  let rand = rng;
+  if (!rand) {
+    let h = 2166136261 >>> 0;
+    for (const c of [holeA[0], holeA[1], holeB[0], holeB[1]]) {
+      h = Math.imul(h ^ (c >>> 0), 16777619) >>> 0;
+    }
+    rand = createRng(h);
+  }
+
+  const need = 5 - board.length;
   let eqA = 0;
   for (let i = 0; i < iterations; i++) {
-    // Partial Fisher-Yates of `need` cards
     for (let k = 0; k < need; k++) {
-      const j = k + ((rng() * (rem.length - k)) | 0);
+      const j = k + ((rand() * (rem.length - k)) | 0);
       const tmp = rem[k];
       rem[k] = rem[j];
       rem[j] = tmp;

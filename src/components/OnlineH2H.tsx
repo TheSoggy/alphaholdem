@@ -356,6 +356,17 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
             <span className="text-xs font-black tracking-widest text-[#f5c430]">
               {activeCode}
             </span>
+            {snapshot && (
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                  snapshot.yourSeat !== null
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/30'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
+                }`}
+              >
+                {snapshot.yourSeat !== null ? `Seat ${snapshot.yourSeat + 1}` : 'Spectator'}
+              </span>
+            )}
             <button
               type="button"
               onClick={copyInvite}
@@ -463,6 +474,7 @@ export const OnlineH2H: React.FC<OnlineH2HProps> = ({
         <PokerTable
           hand={{ ...hand, deck: [] }}
           heroSeat={yourSeat}
+          isSpectator={snapshot.yourSeat === null}
           fourColor={fourColor}
           displayBB={displayBB}
           allInRunoutDrama={allInRunoutDrama}

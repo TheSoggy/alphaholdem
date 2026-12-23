@@ -64,4 +64,26 @@ describe('HoldemRoomCore online H2H state machine', () => {
     expect(expired).toBe(true);
     expect(room.hand!.result?.reason).toBe('fold');
   });
+
+  it('reclaims a disconnected seat on reload and keeps cards visible to seated players', () => {
+    const room = new HoldemRoomCore('RECLM1');
+    room.handleJoin('p1', { type: 'join', name: 'Alice', token: 't1' });
+    room.handleJoin('p2', { type: 'join', name: 'Bob', token: 't2' });
+    expect(room.getSnapshotFor('p1').hand!.players[0].holeCards).not.toBeNull();
+
+    // Seat 1 disconnects (e.g. tab refresh -> new token) and rejoins
+    room.handleDisconnect('p1');
+    room.handleJoin('p1_new', { type: 'join', name: 'Alice', token: 't1_fresh' });
+    const snap = room.getSnapshotFor('p1_new');
+    expect(snap.yourSeat).toBe(0);
+    expect(snap.hand!.players[0].holeCards).not.toBeNull();
+    expect(snap.hand!.players[1].holeCards).toBeNull();
+
+    // 3rd live connection becomes spectator with yourSeat = null and both hands hidden
+    room.handleJoin('p3', { type: 'join', name: 'Watcher', token: 't3' });
+    const spec = room.getSnapshotFor('p3');
+    expect(spec.yourSeat).toBeNull();
+    expect(spec.hand!.players[0].holeCards).toBeNull();
+    expect(spec.hand!.players[1].holeCards).toBeNull();
+  });
 });

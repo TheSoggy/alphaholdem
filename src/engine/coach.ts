@@ -36,6 +36,8 @@ export interface CoachAnalysis {
   handClass: string;
   handLabel: string;
   equityPct: number;
+  equitySamples: number;
+  equityExact: boolean;
   potOddsPct: number;
   mdfPct: number;
   spr: number;
@@ -154,7 +156,7 @@ export function analyzeSpot(
     hero.holeCards,
     state.board,
     villainRange,
-    options.iterations ?? 1000,
+    options.iterations ?? 20000,
   );
   const eq = eqRes.equity;
 
@@ -287,6 +289,8 @@ export function analyzeSpot(
       handClass: hc,
       handLabel: handCtx.label,
       equityPct: Math.round(eq * 1000) / 10,
+      equitySamples: eqRes.samples,
+      equityExact: eqRes.exact,
       potOddsPct: Math.round(potOdds * 1000) / 10,
       mdfPct: Math.round(mdf * 100),
       spr: Math.round(spr * 10) / 10,
@@ -385,6 +389,8 @@ export function analyzeSpot(
     handClass: hc,
     handLabel: handCtx.label,
     equityPct: Math.round(eq * 1000) / 10,
+    equitySamples: eqRes.samples,
+    equityExact: eqRes.exact,
     potOddsPct: Math.round(potOdds * 1000) / 10,
     mdfPct: Math.round(mdf * 100),
     spr: Math.round(spr * 10) / 10,

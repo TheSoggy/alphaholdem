@@ -54,7 +54,7 @@ export function generateTrainingSpot(
     let steps = 0;
     while (!state.result && steps++ < 26) {
       if (state.street === targetStreet && state.toAct === heroSeat) {
-        const analysis = analyzeSpot(state, heroSeat, { iterations: 500 });
+        const analysis = analyzeSpot(state, heroSeat, { iterations: 12000 });
         if (analysis && analysis.candidates.length >= 2) {
           const pool = TITLES[targetStreet];
           const title = pool[Math.floor(rng() * pool.length)];
@@ -93,7 +93,7 @@ export function generateTrainingSpot(
     names: ['Hero', 'Shark AI'],
     rng,
   });
-  const analysis = analyzeSpot(fallbackState, 0, { iterations: 400 })!;
+  const analysis = analyzeSpot(fallbackState, 0, { iterations: 12000 })!;
   return {
     id: `spot_fb_${seed}`,
     category: 'preflop',

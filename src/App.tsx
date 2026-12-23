@@ -253,7 +253,7 @@ export function App() {
 
     engineClient
       .analyzeSpot(hand, 0, {
-        iterations: coachOpen ? 550 : 300,
+        iterations: coachOpen ? 20000 : 6000,
         mode: coachMode,
         villainProfile: oppProfileForCoach,
       })

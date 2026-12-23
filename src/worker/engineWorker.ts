@@ -80,7 +80,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       self.postMessage(res);
     } else if (req.type === 'analyze_spot') {
       const analysis = analyzeSpot(req.state, req.heroSeat, {
-        iterations: req.iterations ?? 480,
+        iterations: req.iterations ?? 20000,
         mode: req.mode ?? 'gto',
         villainProfile: req.villainProfile,
       });
@@ -99,7 +99,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const rec = decisions[i];
         if (rec.seat !== req.savedHand.heroSeat) continue;
         const preState = replayHandToAction(req.savedHand, i);
-        const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 280 });
+        const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 8000 });
         if (!analysis) continue;
         const audit = auditPlayerAction(analysis, {
           type: rec.type as PlayerAction['type'],

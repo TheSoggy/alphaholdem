@@ -110,7 +110,7 @@ class EngineClient {
       const rec = decisions[i];
       if (rec.seat !== req.savedHand.heroSeat) continue;
       const preState = replayHandToAction(req.savedHand, i);
-      const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 240 });
+      const analysis = analyzeSpot(preState, req.savedHand.heroSeat, { iterations: 6000 });
       if (!analysis) continue;
       const audit = auditPlayerAction(analysis, {
         type: rec.type as PlayerAction['type'],
@@ -161,7 +161,7 @@ class EngineClient {
       type: 'analyze_spot',
       state,
       heroSeat,
-      iterations: options.iterations ?? 480,
+      iterations: options.iterations ?? 20000,
       mode: options.mode ?? 'gto',
       villainProfile: options.villainProfile,
     });

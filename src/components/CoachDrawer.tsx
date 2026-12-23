@@ -133,6 +133,11 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
                   <div className="text-sm font-black text-emerald-400 tabular-nums">
                     {analysis.equityPct.toFixed(1)}%
                   </div>
+                  <div className="text-[9px] text-slate-500 tabular-nums">
+                    {analysis.equityExact
+                      ? `Exact · ${analysis.equitySamples.toLocaleString()}`
+                      : `${(analysis.equitySamples / 1000).toFixed(0)}k hands`}
+                  </div>
                 </div>
                 <div className="rounded-xl bg-[#13161c] border border-white/8 p-2 text-center">
                   <div className="text-[10px] text-slate-400 font-semibold">Pot Odds</div>
