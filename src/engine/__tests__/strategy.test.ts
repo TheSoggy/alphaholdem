@@ -9,7 +9,12 @@ import {
   computeHandVsHandEquity,
 } from '../equity';
 import { applyAction, createHand, DEFAULT_CASH_CONFIG } from '../game';
-import { getPreflopStrategy, getSpotSummaryFreqs } from '../ranges';
+import {
+  getMultiSeatRange,
+  getPositionsForSeats,
+  getPreflopStrategy,
+  getSpotSummaryFreqs,
+} from '../ranges';
 import { generateTrainingSpot } from '../spots';
 
 describe('preflop ranges', () => {
@@ -25,6 +30,49 @@ describe('preflop ranges', () => {
     expect(aa.raise).toBe(1);
     const trash = getPreflopStrategy('btn_open', 100, '72o');
     expect(trash.fold).toBeGreaterThan(0.8);
+  });
+
+  it('lists exact positions for 2-max through 9-max and scales RFI/defense monotonically', () => {
+    expect(getPositionsForSeats(2)).toEqual(['BTN', 'BB']);
+    expect(getPositionsForSeats(6)).toEqual(['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB']);
+    expect(getPositionsForSeats(9)).toEqual([
+      'UTG',
+      'UTG+1',
+      'UTG+2',
+      'LJ',
+      'HJ',
+      'CO',
+      'BTN',
+      'SB',
+      'BB',
+    ]);
+
+    const utg9 = getMultiSeatRange({ seats: 9, heroPos: 'UTG', scenario: 'rfi', depth: 100 });
+    const utg6 = getMultiSeatRange({ seats: 6, heroPos: 'UTG', scenario: 'rfi', depth: 100 });
+    const co6 = getMultiSeatRange({ seats: 6, heroPos: 'CO', scenario: 'rfi', depth: 100 });
+    const btn6 = getMultiSeatRange({ seats: 6, heroPos: 'BTN', scenario: 'rfi', depth: 100 });
+    const btn2 = getMultiSeatRange({ seats: 2, heroPos: 'BTN', scenario: 'rfi', depth: 100 });
+
+    expect(utg9.summary.raisePct).toBeLessThan(utg6.summary.raisePct);
+    expect(utg6.summary.raisePct).toBeLessThan(co6.summary.raisePct);
+    expect(co6.summary.raisePct).toBeLessThan(btn6.summary.raisePct);
+    expect(btn6.summary.raisePct).toBeLessThan(btn2.summary.raisePct);
+
+    const bbVsUtg = getMultiSeatRange({
+      seats: 6,
+      heroPos: 'BB',
+      scenario: 'vs_open',
+      openerPos: 'UTG',
+      depth: 100,
+    });
+    const bbVsBtn = getMultiSeatRange({
+      seats: 6,
+      heroPos: 'BB',
+      scenario: 'vs_open',
+      openerPos: 'BTN',
+      depth: 100,
+    });
+    expect(bbVsUtg.summary.foldPct).toBeGreaterThan(bbVsBtn.summary.foldPct);
   });
 });
 

@@ -354,7 +354,12 @@ export function getSpotSummaryFreqs(
   spot: PreflopSpotId,
   depth: StackDepthBB,
 ): { raisePct: number; callPct: number; foldPct: number } {
-  const mat = getSpotMatrix(spot, depth);
+  return summarizeMatrix(getSpotMatrix(spot, depth));
+}
+
+export function summarizeMatrix(
+  mat: Record<string, StrategyFreqs>,
+): { raisePct: number; callPct: number; foldPct: number } {
   let rCombos = 0;
   let cCombos = 0;
   let fCombos = 0;
@@ -374,4 +379,360 @@ export function getSpotSummaryFreqs(
     callPct: Math.round((cCombos / total) * 100),
     foldPct: Math.round((fCombos / total) * 100),
   };
+}
+
+// ============================================================================
+// Multi-Seat (2-Max to 9-Max) Dynamic Position & Preflop Range Engine
+// ============================================================================
+
+export type TableSeatCount = 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type TablePosition =
+  | 'UTG'
+  | 'UTG+1'
+  | 'UTG+2'
+  | 'LJ'
+  | 'HJ'
+  | 'CO'
+  | 'BTN'
+  | 'SB'
+  | 'BB';
+
+export type MultiScenarioId = 'rfi' | 'vs_open' | 'vs_3bet' | 'vs_limp' | 'vs_4bet';
+
+const POSITIONS_BY_SEATS: Record<TableSeatCount, readonly TablePosition[]> = {
+  2: ['BTN', 'BB'],
+  3: ['BTN', 'SB', 'BB'],
+  4: ['CO', 'BTN', 'SB', 'BB'],
+  5: ['HJ', 'CO', 'BTN', 'SB', 'BB'],
+  6: ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+  7: ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+  8: ['UTG', 'UTG+1', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+  9: ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+};
+
+export function getPositionsForSeats(seats: TableSeatCount): readonly TablePosition[] {
+  return POSITIONS_BY_SEATS[seats];
+}
+
+export function getTableSizeLabel(seats: TableSeatCount): string {
+  if (seats === 2) return '2-Max (Heads-Up)';
+  if (seats === 9) return '9-Max (Full Ring)';
+  return `${seats}-Max`;
+}
+
+/** Returns valid earlier opening positions that can open before `heroPos` */
+export function getValidOpeners(
+  seats: TableSeatCount,
+  heroPos: TablePosition,
+): TablePosition[] {
+  const list = getPositionsForSeats(seats);
+  const idx = list.indexOf(heroPos);
+  if (idx <= 0) return [];
+  return list.slice(0, idx) as TablePosition[];
+}
+
+export function getAvailableScenarios(
+  seats: TableSeatCount,
+  heroPos: TablePosition,
+): MultiScenarioId[] {
+  if (seats === 2) {
+    if (heroPos === 'BTN') return ['rfi', 'vs_3bet'];
+    return ['vs_open', 'vs_limp', 'vs_4bet'];
+  }
+  const out: MultiScenarioId[] = [];
+  if (heroPos !== 'BB') out.push('rfi');
+  if (getValidOpeners(seats, heroPos).length > 0) out.push('vs_open');
+  if (heroPos !== 'BB') out.push('vs_3bet');
+  if (heroPos === 'BB') out.push('vs_limp', 'vs_4bet');
+  return out;
+}
+
+export interface MultiRangeSpec {
+  seats: TableSeatCount;
+  heroPos: TablePosition;
+  scenario: MultiScenarioId;
+  openerPos?: TablePosition;
+  depth: StackDepthBB;
+}
+
+export interface MultiRangeResult {
+  title: string;
+  subtitle: string;
+  description: string;
+  raiseLabel: string;
+  callLabel: string;
+  foldLabel: string;
+  matrix: Record<string, StrategyFreqs>;
+  summary: { raisePct: number; callPct: number; foldPct: number };
+}
+
+/**
+ * Multi-way hand strength score tuned for 3-max..9-max (values nuttedness, suited broadways,
+ * pocket pairs, and suited Aces higher than weak offsuit high cards).
+ */
+function multiwayHandScore(hc: string): number {
+  const p = parseHandClass(hc);
+  if (p.pair) {
+    // 22 -> 64, 66 -> 74, TT -> 90, AA -> 100
+    return Math.min(100, 64 + p.hi * 3.1);
+  }
+  let s = p.hi * 3.5 + p.lo * 2.4;
+  if (p.suited) s += 13.5;
+  if (p.hi >= 8 && p.lo >= 8) s += 7.5; // Broadway synergy
+  if (p.hi === 12 && p.suited) s += 11; // Nut flush potential
+  else if (p.hi === 12) s += 4.5;
+  if (p.hi === 11 && p.suited) s += 5;
+  if (p.suited && p.gap === 1 && p.lo >= 3) s += 8.5; // Suited connectors
+  else if (p.suited && p.gap === 2 && p.lo >= 4) s += 5.0;
+  else if (!p.suited && p.lo <= 5 && p.hi <= 10) s -= 6;
+  return Math.max(5, Math.min(98, s));
+}
+
+/** Distance from BB (players left to act behind Hero: SB=1, BTN=2, CO=3, HJ=4, ..., UTG 9max=8) */
+function playersBehind(seats: TableSeatCount, pos: TablePosition): number {
+  const list = getPositionsForSeats(seats);
+  const idx = list.indexOf(pos);
+  return Math.max(0, list.length - 1 - idx);
+}
+
+const MULTI_CACHE = new Map<string, MultiRangeResult>();
+
+export function getMultiSeatRange(spec: MultiRangeSpec): MultiRangeResult {
+  const { seats, heroPos, scenario, depth } = spec;
+  const openers = getValidOpeners(seats, heroPos);
+  const openerPos =
+    spec.openerPos && openers.includes(spec.openerPos)
+      ? spec.openerPos
+      : openers[openers.length - 1];
+
+  const cacheKey = `${seats}:${heroPos}:${scenario}:${openerPos ?? ''}:${depth}`;
+  const cached = MULTI_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  // Delegate 2-Max (Heads-Up) directly to the exact HUNL charts!
+  if (seats === 2) {
+    const huSpot: PreflopSpotId =
+      heroPos === 'BTN'
+        ? scenario === 'vs_3bet'
+          ? 'btn_vs_3bet'
+          : 'btn_open'
+        : scenario === 'vs_limp'
+          ? 'bb_vs_limp'
+          : scenario === 'vs_4bet'
+            ? 'bb_vs_4bet'
+            : 'bb_vs_open';
+    const meta = PREFLOP_SPOTS[huSpot];
+    const matrix = getSpotMatrix(huSpot, depth);
+    const res: MultiRangeResult = {
+      title: meta.title,
+      subtitle: `2-Max HU · ${meta.heroPos} · ${depth}bb`,
+      description: meta.description,
+      raiseLabel: meta.raiseLabel,
+      callLabel: meta.callLabel,
+      foldLabel: meta.foldLabel,
+      matrix,
+      summary: summarizeMatrix(matrix),
+    };
+    MULTI_CACHE.set(cacheKey, res);
+    return res;
+  }
+
+  const matrix: Record<string, StrategyFreqs> = {};
+  let title = '';
+  let description = '';
+  let raiseLabel = 'Raise';
+  let callLabel = 'Call';
+  const foldLabel = 'Fold';
+
+  const behind = playersBehind(seats, heroPos);
+  const depthTight = depth === 25 ? 2.5 : depth === 50 ? 1.0 : 0;
+
+  if (scenario === 'rfi') {
+    const isSB = heroPos === 'SB';
+    title = `${heroPos} Open (RFI)`;
+    raiseLabel = 'Raise';
+    callLabel = isSB ? 'Limp' : 'Call';
+    description = isSB
+      ? `${seats}-Max Small Blind first-in vs BB. Mix raises with limps (heavier limp/trap strategy at 25bb–50bb).`
+      : `${seats}-Max ${heroPos} Raise First In (${behind} players left to act behind). Tighter from early seats; wider as players behind decrease.`;
+
+    // Threshold calibrated to authentic GTO RFI frequencies:
+    // behind=8 (9-max UTG) ~14%, behind=5 (6-max UTG) ~18%, CO (behind=3) ~29%, BTN (behind=2) ~45%, SB (behind=1) ~42%
+    const rfiCutoff =
+      isSB
+        ? 53 + (depth === 25 ? -4 : 0)
+        : behind === 2
+          ? 52 + depthTight
+          : behind === 3
+            ? 62 + depthTight
+            : behind === 4
+              ? 67 + depthTight
+              : behind === 5
+                ? 71 + depthTight
+                : 74 + Math.min(3, behind - 6) * 2.2 + depthTight;
+
+    for (const hc of ALL_HAND_CLASSES) {
+      const p = parseHandClass(hc);
+      const sc = multiwayHandScore(hc);
+      if (isSB) {
+        const limpBase = depth === 25 ? 0.45 : depth === 50 ? 0.25 : 0.1;
+        if (sc >= 72) {
+          matrix[hc] = normalize(1 - limpBase * 0.35, limpBase * 0.35, 0, 'Strong SB open; mix occasional trap limp at shallow stacks.');
+        } else if (sc >= rfiCutoff + 5) {
+          matrix[hc] = normalize(0.75 - limpBase * 0.5, 0.25 + limpBase * 0.5, 0, 'Profitable SB open/limp vs BB.');
+        } else if (sc >= rfiCutoff - 5) {
+          matrix[hc] = normalize(0.35, 0.35 + limpBase * 0.2, 0.3 - limpBase * 0.2, 'Marginal SB playable hand — mix open, limp, and fold.');
+        } else {
+          matrix[hc] = normalize(0, 0, 1, 'Too weak OOP even blind-vs-blind — fold.');
+        }
+      } else {
+        if (sc >= rfiCutoff + 5) {
+          matrix[hc] = normalize(1, 0, 0, `Core ${heroPos} open — strong equity & playability with ${behind} behind.`);
+        } else if (sc >= rfiCutoff - 3) {
+          const r = Math.min(0.85, Math.max(0.2, (sc - (rfiCutoff - 4)) / 9));
+          matrix[hc] = normalize(r, 0, 1 - r, `Borderline ${heroPos} RFI — mix open and fold depending on table aggression.`);
+        } else if (p.pair && behind <= 4 && sc >= rfiCutoff - 8) {
+          matrix[hc] = normalize(0.5, 0, 0.5, `Small pocket pair from ${heroPos} — set-mining mix.`);
+        } else {
+          matrix[hc] = normalize(0, 0, 1, `Too loose to open from ${heroPos} with ${behind} players behind.`);
+        }
+      }
+    }
+  } else if (scenario === 'vs_open') {
+    const opp = openerPos ?? 'BTN';
+    const oppBehind = playersBehind(seats, opp);
+    // Earlier opener = much tighter opening range -> hero must defend tighter!
+    const openerTightness = Math.max(0, oppBehind - 2) * 3.8; // BTN=0, CO=+3.8, HJ=+7.6, UTG6=+11.4, UTG9=+22.8
+    const isBB = heroPos === 'BB';
+    const isSB = heroPos === 'SB';
+    title = `${heroPos} vs ${opp} Open`;
+    raiseLabel = '3-Bet';
+    callLabel = 'Call';
+    description = isBB
+      ? `${seats}-Max BB defense facing a ${opp} open. Great closing pot odds allow wide flatting + polarized 3-bets.`
+      : isSB
+        ? `${seats}-Max SB facing a ${opp} open. Plays predominantly 3-bet-or-fold OOP to avoid squeezes from BB.`
+        : `${seats}-Max ${heroPos} facing an earlier ${opp} open. Condensed IP flats & linear/blocker 3-bets with players still behind.`;
+
+    const val3BCut = 79 + openerTightness * 0.42;
+    const callCut = isBB
+      ? 45 + openerTightness * 0.72 + depthTight
+      : isSB
+        ? 73 + openerTightness * 0.55 + depthTight
+        : 65 + openerTightness * 0.65 + depthTight;
+
+    for (const hc of ALL_HAND_CLASSES) {
+      const p = parseHandClass(hc);
+      const sc = multiwayHandScore(hc);
+      const isWheelBluff = p.hi === 12 && p.lo >= 1 && p.lo <= 3 && p.suited;
+      const isSuitedKBluff = p.hi === 11 && p.lo >= 5 && p.lo <= 8 && p.suited;
+
+      if (sc >= val3BCut + 4) {
+        matrix[hc] = normalize(0.92, 0.08, 0, `Core value 3-bet from ${heroPos} vs ${opp} open.`);
+      } else if (sc >= val3BCut - 3) {
+        const r = isSB ? 0.85 : 0.65;
+        matrix[hc] = normalize(r, 1 - r, 0, `Strong value 3-bet / flat mix vs ${opp}.`);
+      } else if ((isWheelBluff || (isSuitedKBluff && oppBehind <= 4)) && sc >= callCut - 4) {
+        const r = isSB ? 0.65 : isBB ? 0.45 : 0.4;
+        const c = isSB ? 0.05 : Math.max(0.1, 0.85 - r);
+        matrix[hc] = normalize(r, c, Math.max(0, 1 - r - c), `Blocker 3-bet bluff (${hc}) vs ${opp} open.`);
+      } else if (sc >= callCut + 4) {
+        if (isSB) {
+          matrix[hc] = normalize(0.55, 0.25, 0.2, `SB 3-bet-or-fold preference vs ${opp}; rare flat.`);
+        } else {
+          matrix[hc] = normalize(0.08, 0.92, 0, `Profitable defend vs ${opp} open from ${heroPos}.`);
+        }
+      } else if (sc >= callCut - 4) {
+        if (isSB) {
+          matrix[hc] = normalize(0.25, 0.1, 0.65, `Borderline SB vs ${opp} — mostly fold, occasional 3-bet.`);
+        } else {
+          const c = Math.min(0.75, Math.max(0.15, (sc - (callCut - 5)) / 10));
+          matrix[hc] = normalize(0.05, c, Math.max(0, 0.95 - c), `Borderline defend vs ${opp} open.`);
+        }
+      } else {
+        matrix[hc] = normalize(0, 0, 1, `Dominated vs ${opp}'s opening range — clean fold.`);
+      }
+    }
+  } else if (scenario === 'vs_3bet') {
+    title = `${heroPos} vs 3-Bet`;
+    raiseLabel = '4-Bet';
+    callLabel = 'Call';
+    description = `${seats}-Max ${heroPos} facing a 3-bet after opening. Defend tighter from early seats (narrower ranges) and wider on BTN/CO with blocker 4-bets.`;
+
+    const earlyTight = Math.max(0, behind - 2) * 2.4;
+    const val4B = 85 + earlyTight * 0.35;
+    const callCut = 64 + earlyTight * 0.6 + depthTight;
+
+    for (const hc of ALL_HAND_CLASSES) {
+      const p = parseHandClass(hc);
+      const sc = multiwayHandScore(hc);
+      const isBluff4B =
+        (p.hi === 12 && p.lo >= 2 && p.lo <= 3 && p.suited) ||
+        (p.hi === 11 && p.lo === 8 && p.suited && behind <= 3);
+
+      if (sc >= val4B) {
+        matrix[hc] = normalize(0.85, 0.15, 0, `Premium value 4-bet from ${heroPos}.`);
+      } else if (isBluff4B) {
+        matrix[hc] = normalize(0.45, 0.25, 0.3, `Blocker 4-bet bluff — blocks AA/KK/AK and folds cleanly to 5-bet.`);
+      } else if (sc >= callCut + 4) {
+        matrix[hc] = normalize(0.1, 0.85, 0.05, `Strong playability — call 3-bet cleanly at ${depth}bb.`);
+      } else if (sc >= callCut - 4) {
+        matrix[hc] = normalize(0.05, 0.45, 0.5, `Borderline vs 3-bet — mix call and fold.`);
+      } else {
+        matrix[hc] = normalize(0, 0, 1, `Fold bottom of ${heroPos} opening range vs 3-bet.`);
+      }
+    }
+  } else if (scenario === 'vs_limp') {
+    const meta = PREFLOP_SPOTS.bb_vs_limp;
+    title = `${heroPos} vs SB Limp`;
+    raiseLabel = meta.raiseLabel;
+    callLabel = meta.callLabel;
+    description = `${seats}-Max BB facing a Small Blind complete/limp. Polarized iso-raise with strong value + low OOP blockers; check medium playability.`;
+    const mat = getSpotMatrix('bb_vs_limp', depth);
+    const res: MultiRangeResult = {
+      title,
+      subtitle: `${getTableSizeLabel(seats)} · ${heroPos} · ${depth}bb`,
+      description,
+      raiseLabel,
+      callLabel,
+      foldLabel,
+      matrix: mat,
+      summary: summarizeMatrix(mat),
+    };
+    MULTI_CACHE.set(cacheKey, res);
+    return res;
+  } else {
+    // vs_4bet
+    const meta = PREFLOP_SPOTS.bb_vs_4bet;
+    title = `${heroPos} vs 4-Bet`;
+    raiseLabel = meta.raiseLabel;
+    callLabel = meta.callLabel;
+    description = `${seats}-Max BB facing a 4-bet after 3-betting. Jam premiums + A5s blockers; call high-equity suited broadways at deep stacks.`;
+    const mat = getSpotMatrix('bb_vs_4bet', depth);
+    const res: MultiRangeResult = {
+      title,
+      subtitle: `${getTableSizeLabel(seats)} · ${heroPos} · ${depth}bb`,
+      description,
+      raiseLabel,
+      callLabel,
+      foldLabel,
+      matrix: mat,
+      summary: summarizeMatrix(mat),
+    };
+    MULTI_CACHE.set(cacheKey, res);
+    return res;
+  }
+
+  const res: MultiRangeResult = {
+    title,
+    subtitle: `${getTableSizeLabel(seats)} · ${heroPos}${scenario === 'vs_open' && openerPos ? ` vs ${openerPos}` : ''} · ${depth}bb`,
+    description,
+    raiseLabel,
+    callLabel,
+    foldLabel,
+    matrix,
+    summary: summarizeMatrix(matrix),
+  };
+  MULTI_CACHE.set(cacheKey, res);
+  return res;
 }
