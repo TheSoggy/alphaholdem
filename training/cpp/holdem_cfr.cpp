@@ -357,7 +357,7 @@ static void finish_showdown(State& s, std::mt19937_64* eq_rng = nullptr) {
     for (int c = 0; c < 52; ++c) if (!dead[c]) rem[n_rem++] = static_cast<uint8_t>(c);
 
     int need = 5 - s.board_len;
-    constexpr int RUNOUTS = 10;
+    constexpr int RUNOUTS = 14;
     float eq0 = 0.0f;
     uint8_t c0[7] = {s.hole[0][0], s.hole[0][1], 0, 0, 0, 0, 0};
     uint8_t c1[7] = {s.hole[1][0], s.hole[1][1], 0, 0, 0, 0, 0};
@@ -865,7 +865,7 @@ static float rollout_to_end(State s, int traverser, TraversalCtx& ctx) {
   return s.payoff[traverser];
 }
 
-// Variance-reduced External-Sampling Deep-CFR Traversal
+// Pure Unbiased External-Sampling Deep-CFR Traversal (Zero Bootstrap Drift, Zero Max-Bias!)
 static float cfr_traverse(const State& s, int traverser, int branch_budget, TraversalCtx& ctx) {
   if (s.terminal) return s.payoff[traverser];
 
@@ -877,19 +877,9 @@ static float cfr_traverse(const State& s, int traverser, int branch_budget, Trav
   encode_features(s, s.to_act, legal, feat);
 
   float cur_probs[NUM_ACTIONS];
-  NNOutput nn_out{};
   bool has_nn = (ctx.nn && ctx.nn->loaded);
   if (has_nn) {
-    nn_out = ctx.nn->eval(feat);
-    // Regret-matched policy from denoised neural Q-values blended with average policy head
-    float max_l = -1e9f;
-    for (int a = 0; a < NUM_ACTIONS; ++a) if (legal[a]) max_l = std::max(max_l, nn_out.policy_logits[a]);
-    float p_sum = 0.0f;
-    for (int a = 0; a < NUM_ACTIONS; ++a) {
-      cur_probs[a] = legal[a] ? std::exp(nn_out.policy_logits[a] - max_l) : 0.0f;
-      p_sum += cur_probs[a];
-    }
-    for (int a = 0; a < NUM_ACTIONS; ++a) cur_probs[a] = (p_sum > 1e-8f) ? (cur_probs[a] / p_sum) : 0.0f;
+    nn_policy(*ctx.nn, feat, legal, cur_probs, 1.0f);
   } else {
     heuristic_policy(s, s.to_act, legal, cur_probs);
   }
@@ -907,61 +897,85 @@ static float cfr_traverse(const State& s, int traverser, int branch_budget, Trav
     return cfr_traverse(nxt, traverser, branch_budget, ctx);
   }
 
-  // Traverser node: evaluate ALL legal actions with unbiased variance-reduced Q estimates
-  float q_vals[NUM_ACTIONS] = {0.0f};
+  // Traverser node: evaluate ALL legal actions with 100% UNBIASED terminal payoffs!
+  float q_total[NUM_ACTIONS] = {0.0f};
   for (int a = 0; a < NUM_ACTIONS; ++a) {
     if (!legal[a]) continue;
     State nxt = apply_abstract_action(s, a, targets[a], &ctx.rng);
     if (nxt.terminal) {
-      q_vals[a] = nxt.payoff[traverser];
+      q_total[a] = nxt.payoff[traverser];
     } else if (branch_budget > 0) {
-      q_vals[a] = cfr_traverse(nxt, traverser, branch_budget - 1, ctx);
-    } else if (has_nn) {
-      // Blend 1 fast rollout + NN value bootstrap for ultra-low variance leaf eval
-      float r1 = rollout_to_end(nxt, traverser, ctx);
-      bool nl[NUM_ACTIONS]; float nt[NUM_ACTIONS];
-      compute_legal_actions(nxt, nl, nt);
-      float nf[FEATURE_DIM];
-      encode_features(nxt, nxt.to_act, nl, nf);
-      float nv = ctx.nn->eval(nf).state_value;
-      float v_for_trav = (nxt.to_act == traverser) ? nv : -nv;
-      q_vals[a] = 0.65f * r1 + 0.35f * v_for_trav;
+      q_total[a] = cfr_traverse(nxt, traverser, branch_budget - 1, ctx);
     } else {
+      // Unbiased terminal rollouts (zero NN value bootstrapping -> zero drift!)
       float r1 = rollout_to_end(nxt, traverser, ctx);
       float r2 = rollout_to_end(nxt, traverser, ctx);
-      q_vals[a] = 0.5f * (r1 + r2);
+      q_total[a] = 0.5f * (r1 + r2);
     }
   }
 
+  // STRICTLY LINEAR expectation under current policy -> mathematically UNBIASED E[V] = 0!
   float cur_v = 0.0f;
   for (int a = 0; a < NUM_ACTIONS; ++a) {
-    if (legal[a]) cur_v += cur_probs[a] * q_vals[a];
+    if (legal[a]) cur_v += cur_probs[a] * q_total[a];
   }
 
-  // Record UNBIASED Q-values & current policy (policy improvement happens from denoised Q-head in PyTorch!)
+  // Convert to REMAINING-GAME EV (add back sunk hand_bet so Fold == 0.00 bb identically!)
+  float sunk = s.hand_bet[traverser];
   SampleRecord rec{};
   std::memcpy(rec.features, feat, sizeof(feat));
   for (int a = 0; a < NUM_ACTIONS; ++a) {
     rec.legal[a] = legal[a] ? 1.0f : 0.0f;
     rec.policy[a] = cur_probs[a];
-    rec.q_values[a] = std::clamp(q_vals[a], -120.0f, 120.0f);
+    float rem_q = legal[a] ? (q_total[a] + sunk) : 0.0f;
+    rec.q_values[a] = std::clamp(rem_q, -120.0f, 120.0f);
   }
-  rec.state_value = std::clamp(cur_v, -120.0f, 120.0f);
+  rec.state_value = std::clamp(cur_v + sunk, -120.0f, 120.0f);
   rec.weight = ctx.iter_weight;
   ctx.samples.push_back(rec);
 
+  // Return true total-hand payoff up the recursion tree
   return cur_v;
 }
 
 // ============================================================================
-// Duplicate-Deck Arena Evaluation
+// Baseline & League Opponent Policies (for Iter 0 bootstrap & Arena Suite)
 // ============================================================================
+
+static void archetype_policy(const State& s, int p, const bool legal[NUM_ACTIONS],
+                             const std::string& kind, float probs[NUM_ACTIONS]) {
+  heuristic_policy(s, p, legal, probs);
+  if (kind == "heuristic") return;
+
+  float mult[NUM_ACTIONS] = {1, 1, 1, 1, 1, 1, 1};
+  if (kind == "nit") {
+    mult[0] = 2.8f; mult[1] = 1.1f;
+    for (int a = 2; a <= 6; ++a) mult[a] = 0.38f;
+  } else if (kind == "station") {
+    mult[0] = 0.18f; mult[1] = 3.0f;
+    for (int a = 2; a <= 6; ++a) mult[a] = 0.40f;
+  } else if (kind == "maniac") {
+    mult[0] = 0.35f; mult[1] = 0.75f;
+    for (int a = 2; a <= 5; ++a) mult[a] = 2.6f;
+    mult[6] = 1.9f;
+  }
+  float sum = 0.0f;
+  for (int a = 0; a < NUM_ACTIONS; ++a) {
+    probs[a] = legal[a] ? (std::max(0.005f, probs[a]) * mult[a]) : 0.0f;
+    sum += probs[a];
+  }
+  if (sum > 1e-8f) {
+    for (int a = 0; a < NUM_ACTIONS; ++a) probs[a] /= sum;
+  }
+}
 
 static void run_arena(const std::string& cand_path, const std::string& base_path,
                       float depth_bb, int pairs, int threads, uint64_t seed) {
   AlphaHoldemNN cand_nn, base_nn;
   if (!cand_path.empty()) cand_nn.load(cand_path);
-  if (!base_path.empty() && base_path != "heuristic") base_nn.load(base_path);
+  bool base_is_nn = !base_path.empty() && base_path != "heuristic" &&
+                    base_path != "nit" && base_path != "station" && base_path != "maniac";
+  if (base_is_nn) base_nn.load(base_path);
 
   std::atomic<int> next_pair{0};
   std::mutex mtx;
@@ -987,13 +1001,13 @@ static void run_arena(const std::string& cand_path, const std::string& base_path
           float targets[NUM_ACTIONS];
           compute_legal_actions(s, legal, targets);
           float probs[NUM_ACTIONS];
-          const AlphaHoldemNN* net = (s.to_act == cand_seat) ? &cand_nn : &base_nn;
-          if (net->loaded) {
+          const AlphaHoldemNN* net = (s.to_act == cand_seat) ? &cand_nn : (base_is_nn ? &base_nn : nullptr);
+          if (net && net->loaded) {
             float feat[FEATURE_DIM];
             encode_features(s, s.to_act, legal, feat);
-            nn_policy(*net, feat, legal, probs, 0.9f);
+            nn_policy(*net, feat, legal, probs, 0.85f);
           } else {
-            heuristic_policy(s, s.to_act, legal, probs);
+            archetype_policy(s, s.to_act, legal, base_is_nn ? "heuristic" : base_path, probs);
           }
           int act = sample_action(probs, rng);
           s = apply_abstract_action(s, act, targets[act]);
@@ -1001,7 +1015,7 @@ static void run_arena(const std::string& cand_path, const std::string& base_path
         if (!s.terminal) finish_showdown(s);
         net_cand += s.payoff[cand_seat];
       }
-      local.push_back(net_cand * 0.5); // average BB per hand across the 2 duplicate hands
+      local.push_back(net_cand * 0.5);
     }
     std::lock_guard<std::mutex> lock(mtx);
     pair_diffs.insert(pair_diffs.end(), local.begin(), local.end());

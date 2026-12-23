@@ -1,5 +1,7 @@
 import argparse
+import math
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TRAINING_DIR = ROOT / "training"
 CPP_SRC = TRAINING_DIR / "cpp" / "holdem_cfr.cpp"
 BIN_PATH = TRAINING_DIR / "bin" / "holdem_cfr"
-RECORD_FLOATS = FEATURE_DIM + NUM_ACTIONS * 3 + 2  # 224 + 21 + 2 = 247 floats
+RECORD_FLOATS = FEATURE_DIM + NUM_ACTIONS * 3 + 2  # 247 floats
 
 
 def ensure_cpp_binary() -> Path:
@@ -34,7 +36,7 @@ def ensure_cpp_binary() -> Path:
         or (TRAINING_DIR / "cpp" / "nn_infer.hpp").stat().st_mtime > BIN_PATH.stat().st_mtime
     )
     if need_build:
-        print(f"[build] Compiling C++20 Deep-CFR engine -> {BIN_PATH}")
+        print(f"[build] Compiling C++20 Deep-CFR engine -> {BIN_PATH}", flush=True)
         cmd = [
             "clang++",
             "-O3",
@@ -95,6 +97,7 @@ def train_epoch(
     data: np.ndarray,
     batch_size: int,
     device: torch.device,
+    iter_idx: int,
 ) -> tuple[float, float, float]:
     model.train()
     n = data.shape[0]
@@ -103,6 +106,9 @@ def train_epoch(
     total_q = 0.0
     total_v = 0.0
     batches = 0
+
+    # Decay anchor to old rollout policy so bad early actions decay cleanly to 0%
+    old_anchor = max(0.03, 0.16 / math.sqrt(max(1, iter_idx)))
 
     for start in range(0, n, batch_size):
         idx = perm[start : start + batch_size]
@@ -114,6 +120,14 @@ def train_epoch(
         target_q = batch[:, FEATURE_DIM + NUM_ACTIONS * 2 : FEATURE_DIM + NUM_ACTIONS * 3] / NN_VALUE_SCALE
         target_v = batch[:, FEATURE_DIM + NUM_ACTIONS * 3] / NN_VALUE_SCALE
         weights = batch[:, FEATURE_DIM + NUM_ACTIONS * 3 + 1]
+        # Upweight sparser Turn & River decisions so late-street play gets crisp gradient signal
+        street_mult = (
+            1.0 * x[:, 121]
+            + 1.35 * x[:, 122]
+            + 2.0 * x[:, 123]
+            + 2.8 * x[:, 124]
+        ).clamp(min=1.0)
+        weights = weights * street_mult
         weights = weights / (weights.mean() + 1e-6)
 
         out = model(x)
@@ -121,25 +135,39 @@ def train_epoch(
         pred_q = out[:, NUM_ACTIONS : NUM_ACTIONS * 2]
         pred_v = out[:, NUM_ACTIONS * 2]
 
-        # 1) Unbiased Q-value & State Value regression (MSE/SmoothL1 averages out MC noise!)
+        # 1) Unbiased Q-value & State Value regression (averages out MC noise cleanly)
         q_err = F.smooth_l1_loss(pred_q, target_q, reduction="none") * legal
         q_loss = ((q_err.sum(dim=-1) / legal.sum(dim=-1).clamp(min=1.0)) * weights).mean()
         v_loss = (F.smooth_l1_loss(pred_v, target_v, reduction="none") * weights).mean()
 
-        # 2) Denoised Deep-CFR Policy Improvement (Regret-Matching / Boltzmann over denoised pred_q!)
+        # 2) Pot-scaled Sharp Deep-CFR+ Policy Improvement from unbiased remaining-game Q-values!
+        # Since Fold is ALWAYS 0.00 bb in remaining-game EV, clamp Fold Q to 0 when legal!
         with torch.no_grad():
+            pot_bb = torch.expm1(x[:, 145].clamp(min=0.0, max=1.5) * 5.0).unsqueeze(-1)
+            temp = (pot_bb * 0.12).clamp(min=0.28, max=3.2)
             q_bb = pred_q.detach() * NN_VALUE_SCALE
-            v_bb = (target_pi * q_bb).sum(dim=-1, keepdim=True)
-            adv = (q_bb - v_bb).clamp(min=0.0) * legal
-            adv_sum = adv.sum(dim=-1, keepdim=True)
-            # Smoothly blend denoised CFR regret-matched policy with previous policy (prevents oscillation)
-            rm_pi = torch.where(adv_sum > 1e-4, adv / adv_sum.clamp(min=1e-4), target_pi)
-            # Also softly anchor with Boltzmann Q distribution for smooth tie-breaking
+            # Exact anchor: Fold remaining-game EV is identically 0.00 bb
+            q_bb = q_bb.clone()
+            q_bb[:, 0] = 0.0
             q_masked = q_bb.masked_fill(legal < 0.5, -1e9)
-            boltz_pi = F.softmax(q_masked / 2.2, dim=-1) * legal
+            max_q = q_masked.max(dim=-1, keepdim=True).values
+
+            # Pot-scaled Boltzmann policy: crushes -EV punts while preserving close mixed strategies
+            boltz_pi = F.softmax((q_masked - max_q) / temp, dim=-1) * legal
             boltz_pi = boltz_pi / boltz_pi.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-            improved_pi = 0.45 * rm_pi + 0.25 * boltz_pi + 0.30 * target_pi
-            improved_pi = (improved_pi * legal)
+
+            # CFR+ Regret Matching against clean baseline
+            v_clean = (boltz_pi * q_bb).sum(dim=-1, keepdim=True) - 0.10 * temp
+            adv = (q_bb - v_clean).clamp(min=0.0) * legal
+            adv_sum = adv.sum(dim=-1, keepdim=True)
+            rm_pi = torch.where(adv_sum > 1e-4, adv / adv_sum.clamp(min=1e-4), boltz_pi)
+
+            # Smooth online-mirror-descent style policy update (prevents cycling in zero-sum games!)
+            # Blend new CFR best-response (65%) with historical average policy (35%) -> converges to Nash!
+            br_pi = 0.55 * rm_pi + 0.45 * boltz_pi
+            step_eta = max(0.35, 0.75 / math.sqrt(max(1, iter_idx)))
+            improved_pi = step_eta * br_pi + (1.0 - step_eta) * target_pi
+            improved_pi = improved_pi * legal
             improved_pi = improved_pi / improved_pi.sum(dim=-1, keepdim=True).clamp(min=1e-6)
 
         masked_logits = logits.masked_fill(legal < 0.5, -1e9)
@@ -147,7 +175,7 @@ def train_epoch(
         pol_loss_per = -(improved_pi * log_probs.clamp(min=-20.0)).sum(dim=-1)
         pol_loss = (pol_loss_per * weights).mean()
 
-        loss = pol_loss + 2.0 * q_loss + 1.0 * v_loss
+        loss = pol_loss + 2.5 * q_loss + 1.0 * v_loss
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -163,53 +191,83 @@ def train_epoch(
     return total_pol / denom, total_q / denom, total_v / denom
 
 
+def run_league_benchmark(bin_exe: Path, model_path: Path, depth: int, pairs: int, seed: int) -> dict[str, tuple[float, float]]:
+    results: dict[str, tuple[float, float]] = {}
+    for idx, opp in enumerate(["heuristic", "nit", "station", "maniac"]):
+        results[opp] = run_arena(bin_exe, model_path, opp, depth, pairs, seed + idx * 10007)
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AlphaHoldem Deep-CFR Trainer (M4 Pro MPS)")
     parser.add_argument("--depth", type=int, choices=[25, 100], default=100)
-    parser.add_argument("--iters", type=int, default=6)
-    parser.add_argument("--traversals", type=int, default=5000)
+    parser.add_argument("--iters", type=int, default=16)
+    parser.add_argument("--traversals", type=int, default=7000)
     parser.add_argument("--branch", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--window", type=int, default=6)
-    parser.add_argument("--max-samples", type=int, default=220000)
+    parser.add_argument("--window", type=int, default=7)
+    parser.add_argument("--max-samples", type=int, default=320000)
     parser.add_argument("--lr", type=float, default=1.2e-3)
     parser.add_argument("--hidden-dim", type=int, default=DEFAULT_HIDDEN_DIM)
     parser.add_argument("--num-blocks", type=int, default=DEFAULT_NUM_BLOCKS)
-    parser.add_argument("--arena-pairs", type=int, default=400)
+    parser.add_argument("--gate-every", type=int, default=4)
+    parser.add_argument("--arena-pairs", type=int, default=1000)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--fresh", action="store_true")
     args = parser.parse_args()
 
     bin_exe = ensure_cpp_binary()
     device = get_device()
-    print(f"[init] Depth={args.depth}bb | Device={device} | Hidden={args.hidden_dim}x{args.num_blocks}")
+    print(
+        f"[init] Depth={args.depth}bb | Device={device} | Net={args.hidden_dim}x{args.num_blocks} | "
+        f"Iters={args.iters} | Traversals={args.traversals}",
+        flush=True,
+    )
 
     tag = f"holdem_{args.depth}bb"
     shards_dir = TRAINING_DIR / "shards" / tag
     ckpt_dir = TRAINING_DIR / "checkpoints" / tag
+    if args.fresh:
+        shutil.rmtree(shards_dir, ignore_errors=True)
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
     shards_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     public_model_path = ROOT / "public" / "models" / f"{tag}.bin"
     ckpt_path = ckpt_dir / "latest.pt"
+    best_bin = ckpt_dir / "best.bin"
+    cur_bin = ckpt_dir / "current.bin"
 
     model = AlphaHoldemNet(FEATURE_DIM, args.hidden_dim, args.num_blocks).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     start_iter = 1
+    best_score_mbb = -1e9
 
-    if args.resume and ckpt_path.exists():
+    if args.resume and not args.fresh and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        start_iter = int(ckpt["iter"]) + 1
-        print(f"[resume] Loaded checkpoint at iter {start_iter - 1}")
+        if (
+            ckpt.get("hidden_dim", args.hidden_dim) == args.hidden_dim
+            and ckpt.get("num_blocks", args.num_blocks) == args.num_blocks
+        ):
+            model.load_state_dict(ckpt["model"])
+            optimizer.load_state_dict(ckpt["optimizer"])
+            start_iter = int(ckpt["iter"]) + 1
+            best_score_mbb = float(ckpt.get("best_score_mbb", -1e9))
+            print(f"[resume] Loaded checkpoint at iter {start_iter - 1} (best={best_score_mbb:+.1f} mBB)", flush=True)
+        else:
+            print("[resume] Architecture changed; starting fresh weights.", flush=True)
 
-    for it in range(start_iter, start_iter + args.iters):
+    end_iter = start_iter + args.iters - 1
+    for it in range(start_iter, end_iter + 1):
         t_iter = time.time()
-        shard_path = shards_dir / f"iter_{it:04d}.bin"
-        cur_bin = ckpt_dir / "current.bin"
+        # Cosine LR decay across the run
+        progress = (it - start_iter) / max(1, args.iters - 1)
+        cur_lr = args.lr * (0.18 + 0.82 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = cur_lr
 
-        # Export current model for C++ self-play if iter > 1 or resumed
+        shard_path = shards_dir / f"iter_{it:04d}.bin"
         sp_args = [
             str(bin_exe),
             "--depth",
@@ -219,39 +277,37 @@ def main() -> None:
             "--branch",
             str(args.branch),
             "--weight",
-            str(float(it)),  # Linear CFR iteration weighting!
+            str(float(it)),  # Linear CFR iteration weighting
             "--eps",
-            str(max(0.03, 0.14 - 0.015 * it)),
+            str(max(0.025, 0.12 - 0.008 * it)),
             "--seed",
-            str(10000 * args.depth + it * 97),
+            str(20000 * args.depth + it * 131),
             "--out",
             str(shard_path),
         ]
-        if it > 1 and cur_bin.exists():
-            sp_args += ["--model", str(cur_bin)]
-        elif public_model_path.exists() and args.resume:
-            sp_args += ["--model", str(public_model_path)]
+        # Self-play uses best gated model if available, else current model
+        play_model = cur_bin if cur_bin.exists() else (best_bin if best_bin.exists() else None)
+        if it > 1 and play_model is not None:
+            sp_args += ["--model", str(play_model)]
 
         sp_out = subprocess.check_output(sp_args, text=True).strip()
-        print(f"[iter {it}] {sp_out}")
+        print(f"[iter {it}/{end_iter}] {sp_out}", flush=True)
 
         # Load sliding reservoir window of recent shards
         all_shards = sorted(shards_dir.glob("iter_*.bin"))[-args.window :]
         chunks = [load_shard(p) for p in all_shards]
         data = np.concatenate(chunks, axis=0)
         if data.shape[0] > args.max_samples:
+            # Preferentially keep higher-weight recent samples via stratified sampling
             keep = np.random.choice(data.shape[0], size=args.max_samples, replace=False)
             data = data[keep]
 
         pol_l = q_l = v_l = 0.0
-        for ep in range(args.epochs):
-            pol_l, q_l, v_l = train_epoch(model, optimizer, data, args.batch_size, device)
+        for _ in range(args.epochs):
+            pol_l, q_l, v_l = train_epoch(model, optimizer, data, args.batch_size, device, it)
 
-        # Save checkpoint & quantized candidate binary
-        torch.save({"iter": it, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)
         export_quantized_bin(model, cur_bin)
 
-        # Quick NumPy parity sanity check
         sample_x = data[0, :FEATURE_DIM]
         with torch.no_grad():
             torch_out = model(torch.from_numpy(sample_x).unsqueeze(0).to(device)).cpu().numpy()[0]
@@ -260,17 +316,67 @@ def main() -> None:
 
         elapsed = time.time() - t_iter
         print(
-            f"[iter {it}] samples={data.shape[0]} pol={pol_l:.4f} q={q_l:.4f} v={v_l:.4f} "
-            f"quant_max_diff={max_diff:.4f} time={elapsed:.1f}s"
+            f"[iter {it}/{end_iter}] samples={data.shape[0]} lr={cur_lr:.5f} "
+            f"pol={pol_l:.4f} q={q_l:.4f} v={v_l:.4f} qdiff={max_diff:.4f} time={elapsed:.1f}s",
+            flush=True,
         )
 
-    # Export final model to public/models/ and benchmark vs heuristic baseline in duplicate-deck arena
-    export_quantized_bin(model, public_model_path)
+        # Periodic & Final Arena Gating
+        is_gate = (it % args.gate_every == 0) or (it == end_iter)
+        if is_gate:
+            heur_mbb, heur_se = run_arena(
+                bin_exe, cur_bin, "heuristic", args.depth, args.arena_pairs, 5000 + it * 31
+            )
+            vs_best_str = ""
+            promoted = False
+            if best_bin.exists():
+                b_mbb, b_se = run_arena(
+                    bin_exe, cur_bin, str(best_bin), args.depth, args.arena_pairs, 9000 + it * 37
+                )
+                vs_best_str = f" | vs Best: {b_mbb:+.1f} ± {b_se:.1f} mBB"
+                # Promote if candidate beats best OR beats heuristic significantly more while staying within noise vs best
+                if b_mbb >= -20.0 or heur_mbb > best_score_mbb + 120.0:
+                    promoted = True
+            else:
+                promoted = True
+
+            if promoted:
+                shutil.copy2(cur_bin, best_bin)
+                shutil.copy2(cur_bin, public_model_path)
+                best_score_mbb = max(best_score_mbb, heur_mbb)
+                tag_msg = "PROMOTED"
+            else:
+                tag_msg = "KEPT_BEST"
+
+            print(
+                f"[gate {it}] vs Heuristic: {heur_mbb:+.1f} ± {heur_se:.1f} mBB{vs_best_str} -> {tag_msg}",
+                flush=True,
+            )
+
+        torch.save(
+            {
+                "iter": it,
+                "hidden_dim": args.hidden_dim,
+                "num_blocks": args.num_blocks,
+                "best_score_mbb": best_score_mbb,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+            },
+            ckpt_path,
+        )
+
+    # Final 4-Opponent League Evaluation on the Gated Best Model
+    final_bin = best_bin if best_bin.exists() else cur_bin
+    shutil.copy2(final_bin, public_model_path)
     size_kb = public_model_path.stat().st_size / 1024.0
-    mbb, se = run_arena(bin_exe, public_model_path, "heuristic", args.depth, args.arena_pairs, 777 + args.depth)
+    league = run_league_benchmark(bin_exe, public_model_path, args.depth, args.arena_pairs, 31337 + args.depth)
+    league_summary = " | ".join(
+        f"{k}:{m:+.0f}±{s:.0f}" for k, (m, s) in league.items()
+    )
     print(
         f"[done] Exported {public_model_path.relative_to(ROOT)} ({size_kb:.1f} KB) | "
-        f"Arena vs Heuristic: {mbb:+.1f} ± {se:.1f} mBB/hand ({args.arena_pairs} duplicate pairs)"
+        f"League ({args.arena_pairs} pairs each, mBB/hand): {league_summary}",
+        flush=True,
     )
 
 

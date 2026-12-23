@@ -13,7 +13,10 @@ export default {
 
     if (url.pathname === '/api/health') {
       return new Response(JSON.stringify({ ok: true, service: 'alphaholdem' }), {
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'access-control-allow-origin': '*',
+        },
       });
     }
 

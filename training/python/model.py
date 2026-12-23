@@ -11,8 +11,8 @@ NN_VALUE_SCALE = 25.0
 FEATURE_DIM = 224
 NUM_ACTIONS = 7
 HEAD_DIM = 15  # [0..6] policy logits, [7..13] Q-values/25, [14] state value/25
-DEFAULT_HIDDEN_DIM = 256
-DEFAULT_NUM_BLOCKS = 4
+DEFAULT_HIDDEN_DIM = 320
+DEFAULT_NUM_BLOCKS = 5
 
 
 class ResBlock(nn.Module):
