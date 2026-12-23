@@ -122,6 +122,31 @@ describe('equity and board analysis', () => {
       createRng(7),
     );
     expect(eq.equity).toBeGreaterThan(0.75);
+
+    // Exact river enumeration + deterministic flop seeding: repeated calls must be identical
+    const river1 = computeEquityVsRange(
+      parseCards('Jc Th') as [number, number],
+      parseCards('Jd Qd 2d 2h 5c'),
+      { QKs: 1, KQs: 1, AQo: 1, AJo: 1, T9s: 1, '87s': 1 },
+    );
+    const river2 = computeEquityVsRange(
+      parseCards('Jc Th') as [number, number],
+      parseCards('Jd Qd 2d 2h 5c'),
+      { QKs: 1, KQs: 1, AQo: 1, AJo: 1, T9s: 1, '87s': 1 },
+    );
+    expect(river1.equity).toBe(river2.equity);
+
+    const flop1 = computeEquityVsRange(
+      parseCards('As Kh') as [number, number],
+      parseCards('Kd 9h 4h'),
+      { QQ: 1, JJ: 1, KQs: 1, AJs: 1, T9s: 1 },
+    );
+    const flop2 = computeEquityVsRange(
+      parseCards('As Kh') as [number, number],
+      parseCards('Kd 9h 4h'),
+      { QQ: 1, JJ: 1, KQs: 1, AJs: 1, T9s: 1 },
+    );
+    expect(flop1.equity).toBe(flop2.equity);
   });
 });
 

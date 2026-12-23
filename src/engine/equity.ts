@@ -1,6 +1,7 @@
 import type { Card } from './cards';
 import {
   ALL_HAND_CLASSES,
+  createRng,
   expandHandClass,
   handClassOf,
   rankOf,
@@ -430,22 +431,23 @@ export function estimateVillainRange(
 }
 
 /**
- * Fast weighted Monte Carlo equity of `hole` vs a range map on `board`.
+ * Exact (on 5-card river) or deterministic seeded Monte Carlo equity of `hole` vs a range map on `board`.
  */
 export function computeEquityVsRange(
   hole: readonly [Card, Card],
   board: readonly Card[],
   rangeWeights: Record<string, number>,
-  iterations = 600,
-  rng: () => number = Math.random,
+  iterations = 1000,
+  rng?: () => number,
 ): EquityResult {
   const dead = new Uint8Array(52);
   dead[hole[0]] = 1;
   dead[hole[1]] = 1;
   for (const b of board) dead[b] = 1;
 
-  // Build cumulative weighted list of concrete villain combos
+  // Build weighted list of all unblocked concrete villain combos
   const combos: [Card, Card][] = [];
+  const comboWeights: number[] = [];
   const cumWeights: number[] = [];
   let totalW = 0;
 
@@ -456,6 +458,7 @@ export function computeEquityVsRange(
       if (dead[c1] || dead[c2]) continue;
       totalW += w;
       combos.push([c1, c2]);
+      comboWeights.push(w);
       cumWeights.push(totalW);
     }
   }
@@ -464,12 +467,6 @@ export function computeEquityVsRange(
     return { equity: 0.5, winPct: 50, tiePct: 0, samples: 0 };
   }
 
-  // Remaining deck cards (excluding hero + known board)
-  const baseRemaining: Card[] = [];
-  for (let c = 0; c < 52; c++) {
-    if (!dead[c]) baseRemaining.push(c);
-  }
-  const needBoard = 5 - board.length;
   const heroSeven = new Array<Card>(7);
   const vilSeven = new Array<Card>(7);
   heroSeven[0] = hole[0];
@@ -479,12 +476,54 @@ export function computeEquityVsRange(
     vilSeven[2 + i] = board[i];
   }
 
+  // Exact enumeration on 5-card river (<= 990 combos, < 0.25ms, 0% Monte Carlo noise!)
+  if (board.length === 5) {
+    const hs = evaluateCardsFast(heroSeven);
+    let winW = 0;
+    let tieW = 0;
+    for (let i = 0; i < combos.length; i++) {
+      vilSeven[0] = combos[i][0];
+      vilSeven[1] = combos[i][1];
+      const vs = evaluateCardsFast(vilSeven);
+      if (hs > vs) winW += comboWeights[i];
+      else if (hs === vs) tieW += comboWeights[i];
+    }
+    const equity = (winW + tieW * 0.5) / totalW;
+    return {
+      equity,
+      winPct: (winW / totalW) * 100,
+      tiePct: (tieW / totalW) * 100,
+      samples: combos.length,
+    };
+  }
+
+  // Deterministic seed hashed from hole + board + range weight sum so toggling UI never jitters!
+  let rand = rng;
+  if (!rand) {
+    let h = 2166136261 >>> 0;
+    const mix = (v: number) => {
+      h = Math.imul(h ^ (v >>> 0), 16777619) >>> 0;
+    };
+    mix(Math.min(hole[0], hole[1]));
+    mix(Math.max(hole[0], hole[1]));
+    for (const b of board) mix(b);
+    mix(Math.round(totalW * 1000));
+    rand = createRng(h);
+  }
+
+  // Remaining deck cards (excluding hero + known board)
+  const baseRemaining: Card[] = [];
+  for (let c = 0; c < 52; c++) {
+    if (!dead[c]) baseRemaining.push(c);
+  }
+  const needBoard = 5 - board.length;
+
   let wins = 0;
   let ties = 0;
 
   for (let iter = 0; iter < iterations; iter++) {
     // Binary search weighted villain combo
-    const target = rng() * totalW;
+    const target = rand() * totalW;
     let lo = 0;
     let hi = cumWeights.length - 1;
     while (lo < hi) {
@@ -501,7 +540,7 @@ export function computeEquityVsRange(
       let picked = 0;
       const chosen: Card[] = [];
       while (picked < needBoard) {
-        const cand = baseRemaining[(rng() * baseRemaining.length) | 0];
+        const cand = baseRemaining[(rand() * baseRemaining.length) | 0];
         if (cand === v0 || cand === v1) continue;
         let dup = false;
         for (let k = 0; k < picked; k++) {

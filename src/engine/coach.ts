@@ -1,11 +1,11 @@
-import { handClassOf } from './cards';
+import { ALL_HAND_CLASSES, expandHandClass, handClassOf } from './cards';
 import {
   analyzeBoard,
   analyzeHandContext,
   computeEquityVsRange,
   estimateVillainRange,
 } from './equity';
-import { applyExploitativeAdjustment } from './exploiter';
+import { applyExploitativeAdjustment, posteriorRate } from './exploiter';
 import type { OpponentProfile } from './exploiter';
 import { computeAbstractActions, encodeFeatures, NUM_ACTIONS } from './features';
 import { formatPotChips, getLegalActions, otherSeat, roundChips } from './game';
@@ -124,11 +124,37 @@ export function analyzeSpot(
   const boardTex = analyzeBoard(state.board);
   const handCtx = analyzeHandContext(hero.holeCards, state.board);
   const villainRange = estimateVillainRange(state, oppSeat);
+
+  // When in Exploitative mode with a known villain profile, tilt villain's estimated range realistically
+  // (e.g., Tight Nit bets more value-heavy; Maniac bets wider bluffs) — still 100% deterministic!
+  if (mode === 'exploitative' && options.villainProfile && state.board.length >= 3 && toCallBB > 0) {
+    const dRiverAgg =
+      posteriorRate(options.villainProfile.riverAggression) -
+      options.villainProfile.riverAggression.gtoPrior;
+    if (Math.abs(dRiverAgg) >= 0.04) {
+      const boardSet = new Set(state.board);
+      for (const cls of ALL_HAND_CLASSES) {
+        if ((villainRange[cls] ?? 0) <= 0.005) continue;
+        const combos = expandHandClass(cls).filter(
+          ([c1, c2]) => !boardSet.has(c1) && !boardSet.has(c2),
+        );
+        if (combos.length === 0) continue;
+        const ctx = analyzeHandContext(combos[0], state.board);
+        if (ctx.madeTier === 'monster' || ctx.madeTier === 'strong_pair') {
+          // Nit (dRiverAgg < 0) -> value weighted higher; Maniac (dRiverAgg > 0) -> relatively more bluffs
+          villainRange[cls] *= Math.max(0.55, 1 - dRiverAgg * 1.4);
+        } else if (ctx.madeTier === 'air' || ctx.madeTier === 'weak_pair') {
+          villainRange[cls] *= Math.max(0.2, 1 + dRiverAgg * 2.8);
+        }
+      }
+    }
+  }
+
   const eqRes = computeEquityVsRange(
     hero.holeCards,
     state.board,
     villainRange,
-    options.iterations ?? 480,
+    options.iterations ?? 1000,
   );
   const eq = eqRes.equity;
 
@@ -148,6 +174,34 @@ export function analyzeSpot(
     const foldBase = legalMask[0] ? gtoQ[0] : 0;
     for (let a = 0; a < NUM_ACTIONS; a++) {
       if (legalMask[a]) gtoQ[a] = roundChips(gtoQ[a] - foldBase);
+    }
+
+    // Ground River Call EV mathematically against exact range equity (prevents synthetic SpotLab OOD drift!)
+    if (state.street === 'river' && legal.canCall && legalMask[1]) {
+      const exactCallEv = roundChips(eq * (potBB + toCallBB) - toCallBB);
+      gtoQ[1] = exactCallEv;
+      // Also keep river bluff-raise Q bounded cleanly if synthetic SpotLab state lacks prior street history
+      if (state.actions.length <= 1 && eq < 0.65) {
+        for (let a = 2; a < NUM_ACTIONS; a++) {
+          if (!legalMask[a]) continue;
+          const addedBB = (specs[a].targetTotal - hero.streetBet) / bb;
+          const foldEq = Math.min(0.45, (addedBB / (potBB + addedBB)) * 0.72);
+          const eqWhenCalled = Math.max(0.05, eq * 0.45);
+          const boundedRaiseEv = roundChips(
+            foldEq * potBB + (1 - foldEq) * (eqWhenCalled * (potBB + addedBB * 2) - addedBB),
+          );
+          gtoQ[a] = roundChips(0.35 * gtoQ[a] + 0.65 * boundedRaiseEv);
+        }
+        // Recompute coherent softmax probabilities over calibrated river Q-values
+        const rTemp = Math.max(1.2, potBB * 0.16);
+        const maxQ = Math.max(...gtoQ.filter((_, i) => legalMask[i]));
+        let pSum = 0;
+        for (let a = 0; a < NUM_ACTIONS; a++) {
+          gtoProbs[a] = legalMask[a] ? Math.exp(Math.max(-8, (gtoQ[a] - maxQ) / rTemp)) : 0;
+          pSum += gtoProbs[a];
+        }
+        if (pSum > 1e-6) gtoProbs = gtoProbs.map((p) => p / pSum);
+      }
     }
 
     if (state.street === 'preflop') {
