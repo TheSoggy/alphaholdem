@@ -1,16 +1,21 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  FileUp,
   History,
   Loader2,
+  Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import { cardToString } from '../engine/cards';
 import type { ActionGrade } from '../engine/coach';
 import { formatPotChips, replayHandToAction } from '../engine/game';
+import { parseImportedHands, SAMPLE_POKERSTARS_HAND } from '../engine/handImport';
 import type { SavedHand } from '../engine/types';
 import { engineClient } from '../worker/engineClient';
 import type { HandAuditItem } from '../worker/engineWorker';
@@ -20,7 +25,23 @@ interface HandReviewModalProps {
   hands: SavedHand[];
   initialHandId?: string | null;
   fourColor: boolean;
+  onImportHands?: (imported: SavedHand[]) => void;
   onClose: () => void;
+}
+
+interface BulkAuditSummary {
+  handsAudited: number;
+  decisions: number;
+  optimalDecisions: number;
+  totalEvLossBB: number;
+  blunders: number;
+  worstSpot: {
+    handId: string;
+    handNumber: number;
+    actionIndex: number;
+    evLossBB: number;
+    grade: ActionGrade;
+  } | null;
 }
 
 const GRADE_STYLE: Record<ActionGrade, string> = {
@@ -51,6 +72,7 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
   hands,
   initialHandId,
   fourColor,
+  onImportHands,
   onClose,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -60,6 +82,18 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
   const [audits, setAudits] = useState<HandAuditItem[]>([]);
   const [auditing, setAuditing] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  // Import panel state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Bulk Session Audit state
+  const [bulkAuditing, setBulkAuditing] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState(0);
+  const [bulkSummary, setBulkSummary] = useState<BulkAuditSummary | null>(null);
+  const pendingJumpActionRef = useRef<number | null>(null);
 
   const selectedHand = useMemo(
     () => hands.find((h) => h.id === selectedId) ?? hands[0] ?? null,
@@ -79,7 +113,12 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
       setAudits([]);
       return;
     }
-    setStepIdx(decisionActions.length);
+    if (pendingJumpActionRef.current !== null) {
+      setStepIdx(pendingJumpActionRef.current + 1);
+      pendingJumpActionRef.current = null;
+    } else {
+      setStepIdx(decisionActions.length);
+    }
     let cancelled = false;
     setAuditing(true);
     engineClient
@@ -123,18 +162,126 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
     });
   };
 
+  const runImport = (rawText: string) => {
+    const res = parseImportedHands(rawText);
+    if (res.hands.length === 0) {
+      setImportStatus(res.errors[0] ?? 'No valid hands found.');
+      return;
+    }
+    onImportHands?.(res.hands);
+    setSelectedId(res.hands[0].id);
+    setImportOpen(false);
+    setImportText('');
+    setImportStatus(null);
+    setBulkSummary(null);
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result ?? '');
+      setImportText(content);
+      runImport(content);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const runBulkAudit = async () => {
+    if (bulkAuditing || hands.length === 0) return;
+    setBulkAuditing(true);
+    setBulkProgress(0);
+    const slice = hands.slice(0, 20);
+    let decisions = 0;
+    let optimalDecisions = 0;
+    let totalEvLossBB = 0;
+    let blunders = 0;
+    let worstSpot: BulkAuditSummary['worstSpot'] = null;
+
+    for (let i = 0; i < slice.length; i++) {
+      const h = slice[i];
+      try {
+        const items = await engineClient.auditHand(h);
+        for (const it of items) {
+          decisions++;
+          if (it.audit.grade === 'Best' || it.audit.grade === 'Good') optimalDecisions++;
+          if (it.audit.grade === 'Blunder' || it.audit.grade === 'Mistake') blunders++;
+          totalEvLossBB += it.audit.evLossBB;
+          if (!worstSpot || it.audit.evLossBB > worstSpot.evLossBB) {
+            worstSpot = {
+              handId: h.id,
+              handNumber: h.handNumber,
+              actionIndex: it.actionIndex,
+              evLossBB: it.audit.evLossBB,
+              grade: it.audit.grade,
+            };
+          }
+        }
+      } catch {
+        // skip single failed hand
+      }
+      setBulkProgress(i + 1);
+    }
+
+    setBulkSummary({
+      handsAudited: slice.length,
+      decisions,
+      optimalDecisions,
+      totalEvLossBB: Math.round(totalEvLossBB * 100) / 100,
+      blunders,
+      worstSpot,
+    });
+    setBulkAuditing(false);
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="w-full max-w-4xl h-[92dvh] sm:h-[85dvh] bg-[#181c24] border border-white/12 rounded-t-3xl sm:rounded-2xl flex flex-col overflow-hidden animate-sheet-up">
         {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-white/10 shrink-0">
           <div className="flex items-center gap-2">
             <History className="w-4 h-4 text-[#f5c430]" />
             <h2 className="text-sm sm:text-base font-bold text-white">
-              Hand History & Coach Audit
+              Hand History & GTO Session Audit
             </h2>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            {onImportHands && (
+              <button
+                type="button"
+                onClick={() => {
+                  setImportOpen((v) => !v);
+                  setImportStatus(null);
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  importOpen
+                    ? 'bg-[#f5c430] text-[#13161c]'
+                    : 'bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-sky-200'
+                }`}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import
+              </button>
+            )}
+            {hands.length > 0 && (
+              <button
+                type="button"
+                disabled={bulkAuditing}
+                onClick={runBulkAudit}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-xs font-bold text-emerald-200 cursor-pointer disabled:opacity-50"
+              >
+                {bulkAuditing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {bulkAuditing
+                  ? `Auditing ${bulkProgress}/${Math.min(20, hands.length)}...`
+                  : `Bulk Audit (${Math.min(20, hands.length)})`}
+              </button>
+            )}
             {selectedHand && (
               <button
                 type="button"
@@ -155,12 +302,109 @@ export const HandReviewModal: React.FC<HandReviewModalProps> = ({
           </div>
         </div>
 
+        {/* Inline External Hand Importer Panel */}
+        {importOpen && (
+          <div className="px-4 py-3 border-b border-white/10 bg-[#13161c] space-y-2.5 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-white">
+                Import PokerStars / GGPoker / ACR / PokerNow / AlphaHoldem Hands
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setImportText(SAMPLE_POKERSTARS_HAND)}
+                  className="px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-[11px] font-bold text-slate-200 cursor-pointer"
+                >
+                  Load Sample Hand
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-[11px] font-bold text-sky-200 cursor-pointer"
+                >
+                  <FileUp className="w-3 h-3" /> Choose .txt / .csv
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".txt,.csv,.log"
+                  className="hidden"
+                  onChange={handleFileChange}
+                />
+              </div>
+            </div>
+            <textarea
+              rows={4}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder="Paste one or more PokerStars, GGPoker, PokerNow, or AlphaHoldem hand histories here..."
+              className="w-full rounded-xl bg-[#181c24] border border-white/12 p-2.5 text-xs font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-[#f5c430]"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-amber-300">{importStatus ?? ''}</span>
+              <button
+                type="button"
+                onClick={() => runImport(importText)}
+                className="px-3.5 py-1.5 rounded-lg bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] text-xs font-black cursor-pointer"
+              >
+                Parse & Audit Hands
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Bulk Session Audit Summary Banner */}
+        {bulkSummary && (
+          <div className="px-4 py-2.5 border-b border-white/10 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-black text-emerald-300">
+                Session Audit ({bulkSummary.handsAudited} hands · {bulkSummary.decisions} decisions)
+              </span>
+              <span className="text-slate-200 tabular-nums">
+                GTO Accuracy:{' '}
+                <strong className="text-white">
+                  {bulkSummary.decisions > 0
+                    ? Math.round((bulkSummary.optimalDecisions / bulkSummary.decisions) * 100)
+                    : 100}
+                  %
+                </strong>
+              </span>
+              <span className="text-slate-200 tabular-nums">
+                Total EV Lost:{' '}
+                <strong className="text-rose-300">-{bulkSummary.totalEvLossBB.toFixed(1)} bb</strong>
+              </span>
+              <span className="text-slate-200 tabular-nums">
+                Mistakes/Blunders: <strong className="text-amber-300">{bulkSummary.blunders}</strong>
+              </span>
+            </div>
+            {bulkSummary.worstSpot && bulkSummary.worstSpot.evLossBB > 0.1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const w = bulkSummary.worstSpot!;
+                  if (w.handId === selectedHand?.id) {
+                    setStepIdx(w.actionIndex + 1);
+                  } else {
+                    pendingJumpActionRef.current = w.actionIndex;
+                    setSelectedId(w.handId);
+                  }
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/40 text-[11px] font-bold text-rose-200 cursor-pointer"
+              >
+                <AlertTriangle className="w-3 h-3" />
+                Jump to Biggest Leak (#{bulkSummary.worstSpot.handNumber}, -
+                {bulkSummary.worstSpot.evLossBB.toFixed(1)}bb)
+              </button>
+            )}
+          </div>
+        )}
+
         {hands.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-400">
             <History className="w-8 h-8 mb-2 opacity-40" />
             <div className="text-sm font-semibold text-slate-200">No completed hands yet</div>
             <p className="text-xs mt-1 max-w-xs">
-              Play a hand vs AI or online, then open Review to replay every street with GTO Coach EV grading.
+              Play a hand vs AI or online, or click <strong>Import</strong> above to paste PokerStars, GGPoker, or PokerNow hands for instant Deep-CFR EV grading.
             </p>
           </div>
         ) : (

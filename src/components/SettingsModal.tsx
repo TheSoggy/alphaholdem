@@ -1,12 +1,27 @@
 import React, { useState } from 'react';
-import { RotateCcw, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  Check,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
+  Copy,
+  KeyRound,
+  Loader2,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import { OPPONENT_ARCHETYPES } from '../engine/exploiter';
 import type { BotDifficulty, GameFormat } from '../engine/types';
+import { generateSyncKey, isValidSyncKey, normalizeSyncKey } from '../net/syncClient';
 import type { AppSettings } from '../utils/storage';
 
 interface SettingsModalProps {
   settings: AppSettings;
   onSave: (next: AppSettings, resetTable: boolean) => void;
+  onSyncPush?: (syncKey: string, draftSettings: AppSettings) => Promise<string>;
+  onSyncPull?: (syncKey: string) => Promise<string>;
   onClose: () => void;
 }
 
@@ -21,9 +36,14 @@ const EXPLOIT_LEVELS = [
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onSave,
+  onSyncPush,
+  onSyncPull,
   onClose,
 }) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
+  const [syncBusy, setSyncBusy] = useState<'push' | 'pull' | null>(null);
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
 
   const needsReset =
     draft.format !== settings.format ||
@@ -59,11 +79,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     </label>
   );
 
+  const handleCopyKey = () => {
+    const clean = normalizeSyncKey(draft.syncKey);
+    if (!clean) return;
+    navigator.clipboard?.writeText(clean).then(() => {
+      setCopiedKey(true);
+      setTimeout(() => setCopiedKey(false), 1500);
+    });
+  };
+
+  const handlePush = async () => {
+    if (!onSyncPush) return;
+    const clean = normalizeSyncKey(draft.syncKey);
+    if (!isValidSyncKey(clean)) {
+      setSyncMsg('Enter or generate a valid Sync Key (6+ characters) first.');
+      return;
+    }
+    setSyncBusy('push');
+    setSyncMsg(null);
+    const updatedDraft = { ...draft, syncKey: clean };
+    setDraft(updatedDraft);
+    const msg = await onSyncPush(clean, updatedDraft);
+    setSyncMsg(msg);
+    setSyncBusy(null);
+  };
+
+  const handlePull = async () => {
+    if (!onSyncPull) return;
+    const clean = normalizeSyncKey(draft.syncKey);
+    if (!isValidSyncKey(clean)) {
+      setSyncMsg('Enter your Sync Key from your other device first.');
+      return;
+    }
+    setSyncBusy('pull');
+    setSyncMsg(null);
+    setDraft((prev) => ({ ...prev, syncKey: clean }));
+    const msg = await onSyncPull(clean);
+    setSyncMsg(msg);
+    setSyncBusy(null);
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="w-full max-w-md max-h-[90dvh] bg-[#1c2029] border border-white/12 rounded-t-3xl sm:rounded-2xl flex flex-col overflow-hidden animate-sheet-up">
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
-          <h2 className="text-base font-bold text-white">Table & AI Settings</h2>
+          <h2 className="text-base font-bold text-white">Table, AI & Cloud Sync</h2>
           <button
             type="button"
             onClick={onClose}
@@ -88,6 +148,88 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               placeholder="Hero"
             />
           </div>
+
+          {/* Cross-Device Cloud Sync */}
+          {onSyncPush && onSyncPull && (
+            <div className="rounded-2xl bg-[#13161c] border border-sky-400/25 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Cloud className="w-4 h-4 text-sky-400" />
+                  <span className="text-xs font-black uppercase tracking-wider text-sky-300">
+                    Cloud Sync (Phone ↔ Desktop)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const key = generateSyncKey();
+                    setDraft((prev) => ({ ...prev, syncKey: key }));
+                    setSyncMsg('New key generated — tap Push Now to save your vault.');
+                  }}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-[10px] font-bold text-slate-200 cursor-pointer"
+                >
+                  <KeyRound className="w-3 h-3 text-[#f5c430]" /> Generate
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-snug">
+                Zero-password sync key for your Stats, Bayesian Leak Profile, Hand History, and Settings across devices.
+              </p>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={draft.syncKey}
+                  onChange={(e) =>
+                    setDraft({ ...draft, syncKey: e.target.value.toUpperCase() })
+                  }
+                  placeholder="e.g. ALPHA-7K9M-3X2P"
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#1c2029] border border-white/12 text-xs font-mono text-white tracking-wider focus:outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  disabled={!draft.syncKey.trim()}
+                  onClick={handleCopyKey}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 disabled:opacity-35 text-xs font-bold text-slate-200 cursor-pointer"
+                  title="Copy Sync Key"
+                >
+                  {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={syncBusy !== null}
+                  onClick={handlePush}
+                  className="py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-xs font-bold text-sky-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {syncBusy === 'push' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  )}
+                  Push Now
+                </button>
+                <button
+                  type="button"
+                  disabled={syncBusy !== null}
+                  onClick={handlePull}
+                  className="py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-xs font-bold text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {syncBusy === 'pull' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudDownload className="w-3.5 h-3.5" />
+                  )}
+                  Pull from Cloud
+                </button>
+              </div>
+              {syncMsg && (
+                <div className="text-[11px] font-semibold text-amber-300 leading-snug">
+                  {syncMsg}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* AI Opponent Archetype */}
           <div>

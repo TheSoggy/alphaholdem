@@ -4,8 +4,12 @@ import type { CoachAnalysis, CoachMode } from '../engine/coach';
 import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
 import { ensureModelsLoaded } from '../engine/nn';
+import { computeRunoutHeatmap } from '../engine/runouts';
+import type { RunoutHeatmapResult } from '../engine/runouts';
 import { generateTrainingSpot } from '../engine/spots';
-import type { SpotCategory, TrainingSpot } from '../engine/spots';
+import type { SpotCategory, SpotFilter, TrainingSpot } from '../engine/spots';
+import { solvePostflopSubgame } from '../engine/subgameCfr';
+import type { SubgameSolution, SubgameSolveRequest } from '../engine/subgameCfr';
 import type {
   BotDifficulty,
   HandState,
@@ -99,7 +103,23 @@ class EngineClient {
         id: req.id,
         ok: true,
         type: 'generate_spot',
-        spot: generateTrainingSpot(req.category, req.seed),
+        spot: generateTrainingSpot(req.filter ?? req.category, req.seed),
+      };
+    }
+    if (req.type === 'solve_subgame') {
+      return {
+        id: req.id,
+        ok: true,
+        type: 'solve_subgame',
+        solution: solvePostflopSubgame(req.request),
+      };
+    }
+    if (req.type === 'runout_heatmap') {
+      return {
+        id: req.id,
+        ok: true,
+        type: 'runout_heatmap',
+        heatmap: computeRunoutHeatmap(req.state, req.heroSeat),
       };
     }
     const items: HandAuditItem[] = [];
@@ -169,10 +189,29 @@ class EngineClient {
     return null;
   }
 
-  async generateSpot(category: SpotCategory, seed?: number): Promise<TrainingSpot> {
-    const res = await this.call({ type: 'generate_spot', category, seed });
+  async generateSpot(
+    category: SpotCategory,
+    seed?: number,
+    filter?: SpotFilter,
+  ): Promise<TrainingSpot> {
+    const res = await this.call({ type: 'generate_spot', category, filter, seed });
     if (res.ok && res.type === 'generate_spot') return res.spot;
     throw new Error('Unexpected worker response');
+  }
+
+  async solveSubgame(request: SubgameSolveRequest): Promise<SubgameSolution> {
+    const res = await this.call({ type: 'solve_subgame', request });
+    if (res.ok && res.type === 'solve_subgame') return res.solution;
+    throw new Error('Unexpected worker response');
+  }
+
+  async getRunoutHeatmap(
+    state: HandState,
+    heroSeat: SeatIndex,
+  ): Promise<RunoutHeatmapResult | null> {
+    const res = await this.call({ type: 'runout_heatmap', state, heroSeat });
+    if (res.ok && res.type === 'runout_heatmap') return res.heatmap;
+    return null;
   }
 
   async auditHand(savedHand: SavedHand): Promise<HandAuditItem[]> {

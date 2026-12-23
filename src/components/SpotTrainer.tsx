@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Flame,
   Loader2,
+  SlidersHorizontal,
   Sparkles,
   Target,
   XCircle,
@@ -11,7 +12,15 @@ import {
 import { auditPlayerAction } from '../engine/coach';
 import type { ActionAudit, CoachCandidate } from '../engine/coach';
 import { formatPotChips } from '../engine/game';
-import type { SpotCategory, TrainingSpot } from '../engine/spots';
+import type {
+  SpotBoardTexture,
+  SpotCategory,
+  SpotFilter,
+  SpotPosition,
+  SpotPotType,
+  SpotStackDepth,
+  TrainingSpot,
+} from '../engine/spots';
 import { engineClient } from '../worker/engineClient';
 import { PlayingCard } from './PlayingCard';
 
@@ -27,8 +36,41 @@ const CATEGORIES: { id: SpotCategory; label: string }[] = [
   { id: 'river', label: 'River' },
 ];
 
+const POT_TYPES: { id: SpotPotType; label: string }[] = [
+  { id: 'all', label: 'Any Pot' },
+  { id: 'srp', label: 'SRP' },
+  { id: '3bp', label: '3-Bet Pot' },
+];
+
+const POSITIONS: { id: SpotPosition; label: string }[] = [
+  { id: 'all', label: 'Both Pos' },
+  { id: 'ip', label: 'BTN (IP)' },
+  { id: 'oop', label: 'BB (OOP)' },
+];
+
+const STACKS: { id: SpotStackDepth; label: string }[] = [
+  { id: 'all', label: 'Any BB' },
+  { id: 25, label: '25bb' },
+  { id: 50, label: '50bb' },
+  { id: 100, label: '100bb' },
+];
+
+const TEXTURES: { id: SpotBoardTexture; label: string }[] = [
+  { id: 'all', label: 'Any Board' },
+  { id: 'dry', label: 'Dry' },
+  { id: 'wet', label: 'Wet' },
+  { id: 'paired', label: 'Paired' },
+  { id: 'monotone', label: 'Monotone' },
+];
+
 export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
   const [category, setCategory] = useState<SpotCategory>('all');
+  const [potType, setPotType] = useState<SpotPotType>('all');
+  const [position, setPosition] = useState<SpotPosition>('all');
+  const [stackDepth, setStackDepth] = useState<SpotStackDepth>('all');
+  const [texture, setTexture] = useState<SpotBoardTexture>('all');
+  const [showFilters, setShowFilters] = useState(true);
+
   const [spot, setSpot] = useState<TrainingSpot | null>(null);
   const [loading, setLoading] = useState(true);
   const [picked, setPicked] = useState<CoachCandidate | null>(null);
@@ -39,12 +81,29 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
   const [streak, setStreak] = useState(0);
   const [totalEvLoss, setTotalEvLoss] = useState(0);
 
-  const loadNextSpot = useCallback((cat: SpotCategory) => {
+  const activeFilter: SpotFilter = useMemo(
+    () => ({
+      street: category,
+      potType,
+      position,
+      stackDepth,
+      texture: category === 'preflop' ? 'all' : texture,
+    }),
+    [category, potType, position, stackDepth, texture],
+  );
+
+  const activeFilterCount =
+    (potType !== 'all' ? 1 : 0) +
+    (position !== 'all' ? 1 : 0) +
+    (stackDepth !== 'all' ? 1 : 0) +
+    (category !== 'preflop' && texture !== 'all' ? 1 : 0);
+
+  const loadNextSpot = useCallback((flt: SpotFilter) => {
     setLoading(true);
     setPicked(null);
     setAudit(null);
     engineClient
-      .generateSpot(cat, Date.now() ^ Math.floor(Math.random() * 1e9))
+      .generateSpot(flt.street, Date.now() ^ Math.floor(Math.random() * 1e9), flt)
       .then((next) => {
         setSpot(next);
         setLoading(false);
@@ -53,8 +112,8 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
   }, []);
 
   useEffect(() => {
-    loadNextSpot(category);
-  }, [category, loadNextSpot]);
+    loadNextSpot(activeFilter);
+  }, [activeFilter, loadNextSpot]);
 
   const shuffledCandidates = useMemo(() => {
     if (!spot) return [];
@@ -91,7 +150,7 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-3">
-      <div className="max-w-2xl mx-auto space-y-3 pb-6">
+      <div className="max-w-2xl mx-auto space-y-2.5 pb-20 sm:pb-6">
         {/* Top Controls + Scorebar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1 bg-[#1c2029] p-1 rounded-xl border border-white/10 overflow-x-auto">
@@ -111,25 +170,133 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
             ))}
           </div>
 
-          <div className="flex items-center gap-2 text-xs font-bold">
+          <div className="flex items-center gap-1.5 text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => setShowFilters((v) => !v)}
+              className={`px-2.5 py-1 rounded-lg border flex items-center gap-1 cursor-pointer ${
+                activeFilterCount > 0
+                  ? 'bg-sky-500/15 border-sky-400/40 text-sky-300'
+                  : 'bg-[#1c2029] border-white/10 text-slate-300 hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+            </button>
             <span className="px-2.5 py-1 rounded-lg bg-[#1c2029] border border-white/10 text-emerald-400 tabular-nums">
               {accuracy}% ({correct}/{solved})
             </span>
-            <span className="px-2.5 py-1 rounded-lg bg-[#1c2029] border border-white/10 text-amber-300 flex items-center gap-1 tabular-nums">
+            <span className="px-2 py-1 rounded-lg bg-[#1c2029] border border-white/10 text-amber-300 flex items-center gap-1 tabular-nums">
               <Flame className="w-3.5 h-3.5" />
               {streak}
             </span>
-            <span className="px-2.5 py-1 rounded-lg bg-[#1c2029] border border-white/10 text-slate-300 tabular-nums">
-              -{totalEvLoss.toFixed(1)}bb EV
+            <span className="hidden sm:inline-block px-2.5 py-1 rounded-lg bg-[#1c2029] border border-white/10 text-slate-300 tabular-nums">
+              -{totalEvLoss.toFixed(1)}bb
             </span>
           </div>
         </div>
+
+        {/* Granular GTO Drill Filter Bar */}
+        {showFilters && (
+          <div className="rounded-2xl bg-[#1c2029] border border-white/10 p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Pot Type */}
+              <div className="flex items-center gap-0.5 bg-[#13161c] p-0.5 rounded-lg border border-white/8">
+                {POT_TYPES.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setPotType(p.id)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      potType === p.id
+                        ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Position */}
+              <div className="flex items-center gap-0.5 bg-[#13161c] p-0.5 rounded-lg border border-white/8">
+                {POSITIONS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setPosition(p.id)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      position === p.id
+                        ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Stack Depth */}
+              <div className="flex items-center gap-0.5 bg-[#13161c] p-0.5 rounded-lg border border-white/8">
+                {STACKS.map((s) => (
+                  <button
+                    key={String(s.id)}
+                    type="button"
+                    onClick={() => setStackDepth(s.id)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      stackDepth === s.id
+                        ? 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Board Texture (for postflop / all) */}
+              {category !== 'preflop' && (
+                <div className="flex items-center gap-0.5 bg-[#13161c] p-0.5 rounded-lg border border-white/8">
+                  {TEXTURES.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setTexture(t.id)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        texture === t.id
+                          ? 'bg-purple-500/25 text-purple-200 border border-purple-400/40'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {activeFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPotType('all');
+                    setPosition('all');
+                    setStackDepth('all');
+                    setTexture('all');
+                  }}
+                  className="text-[11px] font-bold text-slate-400 hover:text-white px-2 py-1 cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Spot Card */}
         {loading || !spot ? (
           <div className="rounded-3xl bg-[#1c2029] border border-white/10 py-20 flex flex-col items-center justify-center gap-2 text-slate-400">
             <Loader2 className="w-6 h-6 animate-spin text-[#f5c430]" />
-            <span className="text-xs font-semibold">Generating HUNL spot & GTO EVs...</span>
+            <span className="text-xs font-semibold">Generating filtered HUNL spot & GTO EVs...</span>
           </div>
         ) : (
           <div className="rounded-3xl bg-[#1c2029] border border-white/10 overflow-hidden">
@@ -142,9 +309,19 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">{spot.subtitle}</p>
               </div>
-              <span className="px-2.5 py-1 rounded-full bg-white/8 text-[11px] font-bold uppercase text-emerald-300">
-                {spot.category}
-              </span>
+              <div className="flex items-center gap-1 flex-wrap justify-end">
+                {(spot.tags ?? []).map((tag) => (
+                  <span
+                    key={tag}
+                    className="px-2 py-0.5 rounded-full bg-white/8 text-[10px] font-bold text-slate-200"
+                  >
+                    {tag}
+                  </span>
+                ))}
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-bold uppercase text-emerald-300">
+                  {spot.category}
+                </span>
+              </div>
             </div>
 
             {/* Felt Preview */}
@@ -314,7 +491,7 @@ export const SpotTrainer: React.FC<SpotTrainerProps> = ({ fourColor }) => {
                   </p>
                   <button
                     type="button"
-                    onClick={() => loadNextSpot(category)}
+                    onClick={() => loadNextSpot(activeFilter)}
                     className="w-full py-2.5 rounded-xl bg-[#f5c430] hover:bg-[#fbd04c] text-[#13161c] font-black text-sm flex items-center justify-center gap-1 cursor-pointer"
                   >
                     Next Spot <ChevronRight className="w-4 h-4" />

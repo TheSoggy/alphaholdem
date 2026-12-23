@@ -11,6 +11,14 @@ not_found_handling = "single-page-application"
 name = "HOLDEM_ROOM"
 class_name = "HoldemRoom"
 
+[[durable_objects.bindings]]
+name = "SYNC_VAULT"
+class_name = "SyncVault"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["HoldemRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["SyncVault"]

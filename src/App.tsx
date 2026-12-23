@@ -29,6 +29,7 @@ import { SpotTrainer } from './components/SpotTrainer';
 import { StatsModal } from './components/StatsModal';
 import { MobileBottomNav, TopBar } from './components/TopBar';
 import type { AppMode } from './components/TopBar';
+import { isValidSyncKey, normalizeSyncKey, pullCloudSync, pushCloudSync } from './net/syncClient';
 import { playSound } from './utils/sound';
 import {
   loadOpponentProfile,
@@ -173,6 +174,82 @@ export function App() {
     },
     [],
   );
+
+  // Background Cloud Sync whenever stats/hands update and a valid syncKey is configured
+  const syncKeyRef = useRef(settings.syncKey);
+  syncKeyRef.current = settings.syncKey;
+  const syncTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    const key = normalizeSyncKey(settings.syncKey);
+    if (!isValidSyncKey(key)) return;
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => {
+      void pushCloudSync(key, {
+        stats,
+        heroProfile,
+        savedHands,
+        settings,
+      });
+    }, 1500);
+    return () => {
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    };
+  }, [stats, heroProfile, savedHands, settings]);
+
+  const handleImportHands = useCallback((imported: SavedHand[]) => {
+    setSavedHands((prev) => {
+      const next = [...imported, ...prev].slice(0, 80);
+      persistSavedHands(next);
+      return next;
+    });
+  }, []);
+
+  const handleSyncPush = useCallback(
+    async (syncKey: string, draftSettings: AppSettings): Promise<string> => {
+      const clean = normalizeSyncKey(syncKey);
+      const nextSettings = { ...draftSettings, syncKey: clean };
+      setSettings(nextSettings);
+      saveSettings(nextSettings);
+      const res = await pushCloudSync(clean, {
+        stats,
+        heroProfile,
+        savedHands,
+        settings: nextSettings,
+      });
+      if (!res.ok) return `Push failed: ${res.error ?? 'Unknown error'}`;
+      return `Synced ${savedHands.length} hands & ${stats.hands} tracked spots to cloud.`;
+    },
+    [stats, heroProfile, savedHands],
+  );
+
+  const handleSyncPull = useCallback(async (syncKey: string): Promise<string> => {
+    const clean = normalizeSyncKey(syncKey);
+    const res = await pullCloudSync(clean);
+    if (!res.ok) return `Pull failed: ${res.error ?? 'Unknown error'}`;
+    if (!res.found || !res.data) return 'No cloud vault found for this Sync Key yet.';
+
+    const d = res.data;
+    if (d.stats) {
+      const mergedStats = { ...EMPTY_STATS, ...d.stats };
+      setStats(mergedStats);
+      saveStats(mergedStats);
+    }
+    if (d.heroProfile) {
+      const mergedProfile = { ...createEmptyOpponentProfile(), ...d.heroProfile };
+      setHeroProfile(mergedProfile);
+      saveOpponentProfile(mergedProfile);
+    }
+    if (Array.isArray(d.savedHands)) {
+      setSavedHands(d.savedHands);
+      persistSavedHands(d.savedHands);
+    }
+    setSettings((prev) => {
+      const merged = { ...prev, ...(d.settings ?? {}), syncKey: clean };
+      saveSettings(merged);
+      return merged;
+    });
+    return `Restored ${d.savedHands?.length ?? 0} hands & ${d.stats?.hands ?? 0} tracked spots from cloud!`;
+  }, []);
 
   // Record finished AI hand + sound + SNG bustout check
   useEffect(() => {
@@ -423,6 +500,7 @@ export function App() {
           hands={savedHands}
           initialHandId={reviewHandId}
           fourColor={settings.fourColor}
+          onImportHands={handleImportHands}
           onClose={() => setReviewOpen(false)}
         />
       )}
@@ -449,6 +527,8 @@ export function App() {
         <SettingsModal
           settings={settings}
           onSave={handleSaveSettings}
+          onSyncPush={handleSyncPush}
+          onSyncPull={handleSyncPull}
           onClose={() => setSettingsOpen(false)}
         />
       )}

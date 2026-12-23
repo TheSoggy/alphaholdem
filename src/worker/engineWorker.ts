@@ -4,8 +4,12 @@ import type { ActionAudit, CoachAnalysis, CoachMode } from '../engine/coach';
 import type { OpponentProfile } from '../engine/exploiter';
 import { replayHandToAction } from '../engine/game';
 import { ensureModelsLoaded, getLoadedModelTags } from '../engine/nn';
+import { computeRunoutHeatmap } from '../engine/runouts';
+import type { RunoutHeatmapResult } from '../engine/runouts';
 import { generateTrainingSpot } from '../engine/spots';
-import type { SpotCategory, TrainingSpot } from '../engine/spots';
+import type { SpotCategory, SpotFilter, TrainingSpot } from '../engine/spots';
+import { solvePostflopSubgame } from '../engine/subgameCfr';
+import type { SubgameSolution, SubgameSolveRequest } from '../engine/subgameCfr';
 import type {
   BotDifficulty,
   HandState,
@@ -37,12 +41,24 @@ export type WorkerRequest =
       id: number;
       type: 'generate_spot';
       category: SpotCategory;
+      filter?: SpotFilter;
       seed?: number;
     }
   | {
       id: number;
       type: 'audit_hand';
       savedHand: SavedHand;
+    }
+  | {
+      id: number;
+      type: 'solve_subgame';
+      request: SubgameSolveRequest;
+    }
+  | {
+      id: number;
+      type: 'runout_heatmap';
+      state: HandState;
+      heroSeat: SeatIndex;
     };
 
 export interface HandAuditItem {
@@ -59,6 +75,8 @@ export type WorkerResponse =
   | { id: number; ok: true; type: 'analyze_spot'; analysis: CoachAnalysis | null }
   | { id: number; ok: true; type: 'generate_spot'; spot: TrainingSpot }
   | { id: number; ok: true; type: 'audit_hand'; items: HandAuditItem[] }
+  | { id: number; ok: true; type: 'solve_subgame'; solution: SubgameSolution }
+  | { id: number; ok: true; type: 'runout_heatmap'; heatmap: RunoutHeatmapResult | null }
   | { id: number; ok: false; error: string };
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -87,8 +105,16 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const res: WorkerResponse = { id: req.id, ok: true, type: 'analyze_spot', analysis };
       self.postMessage(res);
     } else if (req.type === 'generate_spot') {
-      const spot = generateTrainingSpot(req.category, req.seed);
+      const spot = generateTrainingSpot(req.filter ?? req.category, req.seed);
       const res: WorkerResponse = { id: req.id, ok: true, type: 'generate_spot', spot };
+      self.postMessage(res);
+    } else if (req.type === 'solve_subgame') {
+      const solution = solvePostflopSubgame(req.request);
+      const res: WorkerResponse = { id: req.id, ok: true, type: 'solve_subgame', solution };
+      self.postMessage(res);
+    } else if (req.type === 'runout_heatmap') {
+      const heatmap = computeRunoutHeatmap(req.state, req.heroSeat);
+      const res: WorkerResponse = { id: req.id, ok: true, type: 'runout_heatmap', heatmap };
       self.postMessage(res);
     } else if (req.type === 'audit_hand') {
       const items: HandAuditItem[] = [];

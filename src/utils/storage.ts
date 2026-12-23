@@ -22,6 +22,7 @@ export interface AppSettings {
   startingBB: 25 | 50 | 100 | 200;
   autoTopUp: boolean;
   playerName: string;
+  syncKey: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -36,6 +37,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   startingBB: 100,
   autoTopUp: true,
   playerName: 'Hero',
+  syncKey: '',
 };
 
 const SETTINGS_KEY = 'alphaholdem_settings_v2';
