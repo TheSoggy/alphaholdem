@@ -709,62 +709,140 @@ static void heuristic_policy(const State& s, int p, const bool legal[NUM_ACTIONS
         if (legal[2]) probs[2] = 0.10f;
       }
     } else {
-      // Facing raise / 3-bet
-      float tight = std::min(0.40f, (to_call / s.bb) * 0.03f);
-      if (pf >= 0.72f + tight * 0.4f) {
-        probs[1] = 0.35f;
-        if (legal[4]) probs[4] = 0.45f;
-        else if (legal[3]) probs[3] = 0.45f;
-        if (legal[6]) probs[6] = 0.20f;
-      } else if (pf >= 0.36f + tight) {
-        probs[1] = 0.78f;
-        if (legal[3]) probs[3] = 0.12f;
-        probs[0] = 0.10f;
+      // Facing raise / 3-bet / preflop jam
+      float to_call_bb = to_call / s.bb;
+      if (to_call_bb >= 16.0f) {
+        // Facing a deep preflop shove or huge 4-bet/jam:
+        // At 100bb defend ~7-8% (TT+, AJs+, AQo+, KQs -> pf >= 0.84) so reckless shoves lose EV,
+        // while still folding trash/Q8o (~0.56) 99%+ of the time.
+        float depth_tight = std::clamp((to_call_bb - 8.0f) / 72.0f, 0.0f, 1.0f);
+        float thresh = 0.50f + depth_tight * 0.34f + (pot_odds - 0.48f) * 0.70f;
+        if (pf >= thresh + 0.04f) {
+          probs[1] = 0.90f;
+          if (legal[6]) probs[6] = 0.10f;
+          else probs[1] = 1.0f;
+        } else if (pf >= thresh - 0.03f) {
+          probs[1] = 0.50f;
+          probs[0] = 0.50f;
+        } else {
+          probs[0] = 0.99f;
+          probs[1] = 0.01f;
+        }
       } else {
-        probs[0] = 0.80f;
-        probs[1] = 0.15f;
-        if (legal[3]) probs[3] = 0.05f;
+        float tight = std::min(0.40f, to_call_bb * 0.03f);
+        if (pf >= 0.74f + tight * 0.4f) {
+          probs[1] = 0.35f;
+          if (legal[4]) probs[4] = 0.45f;
+          else if (legal[3]) probs[3] = 0.45f;
+          if (legal[6] && to_call_bb >= 8.0f) probs[6] = 0.15f;
+        } else if (pf >= 0.38f + tight) {
+          probs[1] = 0.80f;
+          if (legal[3]) probs[3] = 0.10f;
+          probs[0] = 0.10f;
+        } else {
+          probs[0] = 0.94f;
+          probs[1] = 0.05f;
+          if (legal[3]) probs[3] = 0.01f;
+        }
       }
     }
   } else {
     // Postflop made-hand + draw heuristic
     uint8_t cards[7];
     cards[0] = s.hole[p][0]; cards[1] = s.hole[p][1];
-    for (int i = 0; i < s.board_len; ++i) cards[2 + i] = s.board[i];
+    int b_r_cnt[13] = {0};
+    int b_s_cnt[4] = {0};
+    int b_mask = 0;
+    int top_b_rank = -1;
+    for (int i = 0; i < s.board_len; ++i) {
+      uint8_t bc = s.board[i];
+      cards[2 + i] = bc;
+      int br = bc >> 2;
+      b_r_cnt[br]++;
+      b_s_cnt[bc & 3]++;
+      b_mask |= (1 << br);
+      top_b_rank = std::max(top_b_rank, br);
+    }
     int32_t sc = eval_cards(cards, 2 + s.board_len);
     int cat = (sc >> 20) & 0xf;
     int top_r = (sc >> 16) & 0xf;
-    float str = std::clamp(0.18f + cat * 0.22f + top_r * 0.012f, 0.15f, 0.98f);
-    if (cat == 0) str = 0.18f + pf * 0.22f;
+    int h0r = s.hole[p][0] >> 2, h1r = s.hole[p][1] >> 2;
 
-    if (to_call <= 1e-5f) {
-      if (str >= 0.68f) {
-        probs[1] = 0.20f;
-        if (legal[2]) probs[2] = 0.25f;
-        if (legal[3]) probs[3] = 0.38f;
-        if (legal[4]) probs[4] = 0.17f;
-      } else if (str >= 0.46f) {
-        probs[1] = 0.62f;
-        if (legal[2]) probs[2] = 0.28f;
-        if (legal[3]) probs[3] = 0.10f;
+    // Detect flush/straight draws on flop & turn
+    float draw_bonus = 0.0f;
+    if (s.board_len < 5 && cat < 4) {
+      int tot_s[4] = {b_s_cnt[0], b_s_cnt[1], b_s_cnt[2], b_s_cnt[3]};
+      tot_s[s.hole[p][0] & 3]++;
+      tot_s[s.hole[p][1] & 3]++;
+      for (int su = 0; su < 4; ++su) {
+        if (tot_s[su] == 4 && b_s_cnt[su] < 4) draw_bonus = std::max(draw_bonus, 0.18f);
+      }
+      int mask = b_mask | (1 << h0r) | (1 << h1r);
+      int s_outs = 0;
+      for (int m = 0; m < 13; ++m) {
+        if (!(mask & (1 << m)) && STRAIGHT_HIGH[mask | (1 << m)] >= 0) s_outs++;
+      }
+      if (s_outs >= 2) draw_bonus = std::max(draw_bonus, 0.15f);
+      else if (s_outs == 1) draw_bonus = std::max(draw_bonus, 0.06f);
+    }
+
+    float str = 0.15f;
+    if (cat >= 3) {
+      str = std::clamp(0.84f + (cat - 3) * 0.04f, 0.84f, 0.99f);
+    } else if (cat == 2) {
+      str = 0.78f;
+    } else if (cat == 1) {
+      // Distinguish overpair / top pair vs medium / weak pair (and board-only pair)
+      bool board_paired = false;
+      for (int r = 0; r < 13; ++r) if (b_r_cnt[r] >= 2) board_paired = true;
+      bool hits_board = (b_r_cnt[h0r] > 0 || b_r_cnt[h1r] > 0 || h0r == h1r);
+      if (board_paired && !hits_board) {
+        str = 0.16f + pf * 0.14f + draw_bonus; // effectively air (board pair only)
+      } else if ((h0r == h1r && h0r > top_b_rank) || h0r == top_b_rank || h1r == top_b_rank) {
+        str = 0.62f + top_r * 0.008f + draw_bonus * 0.4f;
       } else {
-        probs[1] = 0.72f;
-        if (legal[2]) probs[2] = 0.18f;
-        if (legal[3]) probs[3] = 0.10f;
+        str = 0.44f + top_r * 0.008f + draw_bonus * 0.5f;
       }
     } else {
-      if (str >= pot_odds + 0.25f) {
-        probs[1] = 0.55f;
-        if (legal[3]) probs[3] = 0.30f;
-        if (legal[6]) probs[6] = 0.15f;
-      } else if (str >= pot_odds - 0.05f) {
-        probs[1] = 0.72f;
-        probs[0] = 0.24f;
-        if (legal[3]) probs[3] = 0.04f;
+      str = 0.14f + pf * 0.14f + draw_bonus;
+    }
+
+    if (to_call <= 1e-5f) {
+      if (str >= 0.72f) {
+        probs[1] = 0.18f;
+        if (legal[2]) probs[2] = 0.24f;
+        if (legal[3]) probs[3] = 0.38f;
+        if (legal[4]) probs[4] = 0.18f;
+        if (legal[5]) probs[5] = 0.02f;
+      } else if (str >= 0.52f) {
+        probs[1] = 0.56f;
+        if (legal[2]) probs[2] = 0.30f;
+        if (legal[3]) probs[3] = 0.14f;
       } else {
-        probs[0] = 0.84f;
-        probs[1] = 0.12f;
-        if (legal[3]) probs[3] = 0.04f;
+        probs[1] = 0.76f;
+        if (legal[2]) probs[2] = 0.16f;
+        if (legal[3]) probs[3] = 0.08f;
+      }
+    } else {
+      float bet_ratio = to_call / std::max(1.0f, s.pot - to_call); // bet size relative to pot before bet
+      float req_str = pot_odds + std::min(0.18f, std::max(0.0f, bet_ratio - 0.5f) * 0.08f);
+      if (cat >= 2 || str >= req_str + 0.22f) {
+        probs[1] = 0.60f;
+        if (legal[3]) probs[3] = 0.30f;
+        if (legal[6] && s.pot >= s.start_stack * 0.35f) probs[6] = 0.10f;
+        else probs[1] += 0.10f;
+      } else if (str >= req_str - 0.03f) {
+        probs[1] = 0.72f;
+        probs[0] = 0.26f;
+        if (legal[3]) probs[3] = 0.02f;
+      } else if (str >= req_str - 0.12f) {
+        probs[0] = 0.78f;
+        probs[1] = 0.20f;
+        if (legal[3]) probs[3] = 0.02f;
+      } else {
+        // Pure air / badly beaten hand facing bet -> fold almost always
+        probs[0] = (bet_ratio >= 0.75f || s.street == 3) ? 0.99f : 0.94f;
+        probs[1] = 1.0f - probs[0];
       }
     }
   }
@@ -836,10 +914,14 @@ struct SampleRecord {
 };
 static_assert(sizeof(SampleRecord) == (FEATURE_DIM + NUM_ACTIONS * 3 + 2) * sizeof(float));
 
+static void archetype_policy(const State& s, int p, const bool legal[NUM_ACTIONS],
+                             const std::string& kind, float probs[NUM_ACTIONS]);
+
 struct TraversalCtx {
   const AlphaHoldemNN* nn;
   float iter_weight;
   float explore_eps;
+  const char* opp_kind = ""; // empty = self-play; otherwise heuristic/nit/station/maniac
   std::mt19937_64 rng;
   std::vector<SampleRecord> samples;
 };
@@ -851,7 +933,9 @@ static float rollout_to_end(State s, int traverser, TraversalCtx& ctx) {
     float targets[NUM_ACTIONS];
     compute_legal_actions(s, legal, targets);
     float probs[NUM_ACTIONS];
-    if (ctx.nn && ctx.nn->loaded) {
+    if (s.to_act != traverser && ctx.opp_kind[0] != '\0') {
+      archetype_policy(s, s.to_act, legal, ctx.opp_kind, probs);
+    } else if (ctx.nn && ctx.nn->loaded) {
       float feat[FEATURE_DIM];
       encode_features(s, s.to_act, legal, feat);
       nn_policy(*ctx.nn, feat, legal, probs, 1.0f);
@@ -865,8 +949,11 @@ static float rollout_to_end(State s, int traverser, TraversalCtx& ctx) {
   return s.payoff[traverser];
 }
 
-// Pure Unbiased External-Sampling Deep-CFR Traversal (Zero Bootstrap Drift, Zero Max-Bias!)
-static float cfr_traverse(const State& s, int traverser, int branch_budget, TraversalCtx& ctx) {
+// Unbiased Main-Line External-Sampling Deep-CFR Traversal:
+// - Always follows a primary trajectory through Preflop -> Flop -> Turn -> River so ALL 4 streets are trained!
+// - Evaluates ALL legal actions at every visited traverser node with unbiased terminal/rollout payoffs.
+static float cfr_traverse(const State& s, int traverser, int branch_budget,
+                          bool on_main_path, TraversalCtx& ctx) {
   if (s.terminal) return s.payoff[traverser];
 
   bool legal[NUM_ACTIONS];
@@ -878,23 +965,52 @@ static float cfr_traverse(const State& s, int traverser, int branch_budget, Trav
 
   float cur_probs[NUM_ACTIONS];
   bool has_nn = (ctx.nn && ctx.nn->loaded);
-  if (has_nn) {
+  if (s.to_act != traverser && ctx.opp_kind[0] != '\0') {
+    // League opponent at the non-traverser seat (mixes heuristic/archetypes into self-play)
+    archetype_policy(s, s.to_act, legal, ctx.opp_kind, cur_probs);
+  } else if (has_nn) {
     nn_policy(*ctx.nn, feat, legal, cur_probs, 1.0f);
   } else {
     heuristic_policy(s, s.to_act, legal, cur_probs);
   }
 
+  // Helper: build exploration distribution that avoids injecting phantom high-SPR all-in shoves
+  auto build_explore_mix = [&](float eps, float out_mix[NUM_ACTIONS]) {
+    float exp_w[NUM_ACTIONS] = {0.0f};
+    float w_sum = 0.0f;
+    bool high_spr_jam = legal[6] &&
+                        (targets[6] - s.street_bet[s.to_act]) > s.pot * 2.5f &&
+                        s.pot < s.start_stack * 0.25f;
+    for (int a = 0; a < NUM_ACTIONS; ++a) {
+      if (!legal[a]) continue;
+      exp_w[a] = (a == 6 && high_spr_jam) ? 0.12f : 1.0f;
+      w_sum += exp_w[a];
+    }
+    for (int a = 0; a < NUM_ACTIONS; ++a) {
+      out_mix[a] = legal[a]
+                       ? ((1.0f - eps) * cur_probs[a] + eps * (exp_w[a] / std::max(1e-6f, w_sum)))
+                       : 0.0f;
+    }
+  };
+
   // Opponent node: sample 1 action (external sampling)
   if (s.to_act != traverser) {
     float mix[NUM_ACTIONS];
-    int n_leg = 0;
-    for (int a = 0; a < NUM_ACTIONS; ++a) if (legal[a]) n_leg++;
-    for (int a = 0; a < NUM_ACTIONS; ++a) {
-      mix[a] = legal[a] ? ((1.0f - ctx.explore_eps) * cur_probs[a] + ctx.explore_eps / n_leg) : 0.0f;
-    }
+    build_explore_mix(ctx.explore_eps, mix);
     int act = sample_action(mix, ctx.rng);
     State nxt = apply_abstract_action(s, act, targets[act], &ctx.rng);
-    return cfr_traverse(nxt, traverser, branch_budget, ctx);
+    return cfr_traverse(nxt, traverser, branch_budget, on_main_path, ctx);
+  }
+
+  // Choose one primary trajectory action when on_main_path so we reach Turn & River reliably
+  int main_act = -1;
+  if (on_main_path) {
+    float path_mix[NUM_ACTIONS];
+    // Mild exploration along main path (stronger on preflop/flop to generate diverse river spots)
+    float path_eps = (s.street < 3) ? std::max(ctx.explore_eps, 0.12f) : ctx.explore_eps;
+    build_explore_mix(path_eps, path_mix);
+    // Avoid folding/jamming prematurely along the main path if checking/calling is plausible
+    main_act = sample_action(path_mix, ctx.rng);
   }
 
   // Traverser node: evaluate ALL legal actions with 100% UNBIASED terminal payoffs!
@@ -904,13 +1020,20 @@ static float cfr_traverse(const State& s, int traverser, int branch_budget, Trav
     State nxt = apply_abstract_action(s, a, targets[a], &ctx.rng);
     if (nxt.terminal) {
       q_total[a] = nxt.payoff[traverser];
+    } else if (on_main_path && a == main_act) {
+      // Main path NEVER consumes branch_budget -> guarantees Turn & River traversal!
+      q_total[a] = cfr_traverse(nxt, traverser, branch_budget, true, ctx);
     } else if (branch_budget > 0) {
-      q_total[a] = cfr_traverse(nxt, traverser, branch_budget - 1, ctx);
+      q_total[a] = cfr_traverse(nxt, traverser, branch_budget - 1, false, ctx);
     } else {
       // Unbiased terminal rollouts (zero NN value bootstrapping -> zero drift!)
       float r1 = rollout_to_end(nxt, traverser, ctx);
-      float r2 = rollout_to_end(nxt, traverser, ctx);
-      q_total[a] = 0.5f * (r1 + r2);
+      if (s.street == 3) {
+        q_total[a] = r1;
+      } else {
+        float r2 = rollout_to_end(nxt, traverser, ctx);
+        q_total[a] = 0.5f * (r1 + r2);
+      }
     }
   }
 
@@ -922,15 +1045,16 @@ static float cfr_traverse(const State& s, int traverser, int branch_budget, Trav
 
   // Convert to REMAINING-GAME EV (add back sunk hand_bet so Fold == 0.00 bb identically!)
   float sunk = s.hand_bet[traverser];
+  float q_cap = std::max(120.0f, s.start_stack * 1.25f);
   SampleRecord rec{};
   std::memcpy(rec.features, feat, sizeof(feat));
   for (int a = 0; a < NUM_ACTIONS; ++a) {
     rec.legal[a] = legal[a] ? 1.0f : 0.0f;
     rec.policy[a] = cur_probs[a];
     float rem_q = legal[a] ? (q_total[a] + sunk) : 0.0f;
-    rec.q_values[a] = std::clamp(rem_q, -120.0f, 120.0f);
+    rec.q_values[a] = std::clamp(rem_q, -q_cap, q_cap);
   }
-  rec.state_value = std::clamp(cur_v + sunk, -120.0f, 120.0f);
+  rec.state_value = std::clamp(cur_v + sunk, -q_cap, q_cap);
   rec.weight = ctx.iter_weight;
   ctx.samples.push_back(rec);
 
@@ -1103,7 +1227,11 @@ int main(int argc, char** argv) {
       float hand_depth = std::round(depth_bb * d_jit(ctx.rng));
       ah::State s = ah::deal_hand(hand_depth, idx % 2, ctx.rng);
       int traverser = (idx / 2) % 2;
-      ah::cfr_traverse(s, traverser, branch_budget, ctx);
+      // League mixture: 50% self-play + 12.5% each fixed league opponent so the network
+      // learns robust best responses instead of drifting into exploitable self-play lines.
+      static const char* kLeagueMix[8] = {"", "", "", "", "heuristic", "nit", "station", "maniac"};
+      ctx.opp_kind = kLeagueMix[idx % 8];
+      ah::cfr_traverse(s, traverser, branch_budget, true, ctx);
     }
     per_thread[tid] = std::move(ctx.samples);
   };

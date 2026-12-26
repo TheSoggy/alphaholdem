@@ -14,7 +14,7 @@ import type { OpponentProfile } from './exploiter';
 import { computeAbstractActions, encodeFeatures, NUM_ACTIONS } from './features';
 import { getLegalActions, otherSeat, roundChips } from './game';
 import { evalModel, getLoadedModel } from './nn';
-import { closestStackDepth, getPreflopStrategy } from './ranges';
+import { closestStackDepth, getPreflopFacingJamStrategy, getPreflopStrategy } from './ranges';
 import type { PreflopSpotId } from './ranges';
 import type { BotDifficulty, HandState, PlayerAction } from './types';
 
@@ -173,19 +173,32 @@ export function chooseBotAction(
     return fallbackHeuristicAction(state, difficulty, rng);
   }
 
+  const legal = getLegalActions(state, seat);
   const specs = computeAbstractActions(state, seat);
   const legalMask = specs.map((s) => s.legal);
   const features = encodeFeatures(state, seat, specs);
   const nnOut = evalModel(model, features, legalMask, 0.92);
 
-  // Lightly anchor preflop neural probabilities with HUNL GTO chart prior for crisp preflop frequencies
+  const potBB = Math.max(1, state.pot / state.bigBlind);
+  const toCallBB = legal.callAmount / state.bigBlind;
+  const foldBase = legalMask[0] ? nnOut.qValuesBB[0] : 0;
+  const qValuesBB = nnOut.qValuesBB.map((q, a) => (legalMask[a] ? q - foldBase : 0));
+
+  // Lightly anchor preflop neural probabilities with HUNL GTO chart prior (and jam-aware prior vs huge shoves)
   let probs = [...nnOut.probs];
   if (state.street === 'preflop' && state.players[seat].holeCards) {
     const hole = state.players[seat].holeCards!;
     const hc = handClassOf(hole[0], hole[1]);
     const depth = closestStackDepth(effStartBB);
+    const facingAllIn = legal.canCall && !legal.canRaise;
+    const isLargeJam =
+      legal.canCall &&
+      ((facingAllIn && toCallBB >= 10) || toCallBB >= Math.max(18, effStartBB * 0.45));
+
+    const chart = isLargeJam
+      ? getPreflopFacingJamStrategy(hc, toCallBB, potBB)
+      : getPreflopStrategy(detectPreflopSpot(state, seat), depth, hc);
     const spot = detectPreflopSpot(state, seat);
-    const chart = getPreflopStrategy(spot, depth, hc);
     const prior = new Array<number>(NUM_ACTIONS).fill(0);
     if (legalMask[0]) prior[0] = chart.fold;
     if (legalMask[1]) prior[1] = chart.call;
@@ -206,9 +219,62 @@ export function chooseBotAction(
     }
     const pSum = prior.reduce((a, b) => a + b, 0);
     if (pSum > 1e-6) {
+      // When facing a huge deep preflop shove where chart says pure fold (0% call), don't let NN call trash
+      const priorWeight = isLargeJam && toCallBB >= 25 ? 0.82 : 0.42;
+      const nnWeight = 1 - priorWeight;
       for (let a = 0; a < NUM_ACTIONS; a++) {
-        probs[a] = legalMask[a] ? 0.58 * nnOut.probs[a] + 0.42 * (prior[a] / pSum) : 0;
+        probs[a] = legalMask[a] ? nnWeight * nnOut.probs[a] + priorWeight * (prior[a] / pSum) : 0;
       }
+      if (isLargeJam && legalMask[0] && legalMask[1] && chart.call <= 0.01) {
+        probs[1] = 0;
+        probs[0] = 1;
+      }
+    }
+  }
+
+  // On the river facing a bet, ground Call EV against exact range equity (exact enumeration <= 990 combos, ~0.5 ms)
+  if (state.street === 'river' && legal.canCall && legalMask[1] && state.players[seat].holeCards) {
+    const oppSeat = otherSeat(seat);
+    const hole = state.players[seat].holeCards!;
+    const villainRange = estimateVillainRange(state, oppSeat);
+    const eq = computeEquityVsRange(hole, state.board, villainRange).equity;
+    const exactCallEv = eq * (potBB + toCallBB) - toCallBB;
+    qValuesBB[1] = 0.45 * qValuesBB[1] + 0.55 * exactCallEv;
+    if (exactCallEv < -Math.max(1.5, potBB * 0.12)) {
+      qValuesBB[1] = Math.min(qValuesBB[1], exactCallEv);
+    }
+  }
+
+  // Coherent EV guardrail: damp/prune actions whose Q-value is massively worse than the best legal action
+  // (preserves close mixed GTO frequencies while eliminating catastrophic -EV punts)
+  let bestQ = -Infinity;
+  for (let a = 0; a < NUM_ACTIONS; a++) {
+    if (legalMask[a] && qValuesBB[a] > bestQ) bestQ = qValuesBB[a];
+  }
+  if (Number.isFinite(bestQ)) {
+    const scale = Math.max(0.8, Math.min(8.0, potBB * 0.1));
+    let pSum = 0;
+    for (let a = 0; a < NUM_ACTIONS; a++) {
+      if (!legalMask[a]) continue;
+      const gap = bestQ - qValuesBB[a];
+      if (gap > scale * 1.5) {
+        const damp = Math.exp(-Math.min(18, (gap - scale * 1.5) / scale));
+        probs[a] *= damp < 0.004 ? 0 : damp;
+      }
+      pSum += probs[a];
+    }
+    if (pSum > 1e-8) {
+      for (let a = 0; a < NUM_ACTIONS; a++) probs[a] /= pSum;
+    } else {
+      let bestIdx = 0;
+      for (let a = 0; a < NUM_ACTIONS; a++) {
+        if (legalMask[a] && qValuesBB[a] >= bestQ - 1e-6) {
+          bestIdx = a;
+          break;
+        }
+      }
+      probs = new Array<number>(NUM_ACTIONS).fill(0);
+      probs[bestIdx] = 1;
     }
   }
 
@@ -219,7 +285,7 @@ export function chooseBotAction(
       state,
       seat,
       probs,
-      nnOut.qValuesBB,
+      qValuesBB,
       specs,
       profile,
       opts.exploitStrength ?? 1.0,

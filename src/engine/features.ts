@@ -298,16 +298,18 @@ export function encodeFeatures(
   out[143] = maxBoardSuit >= 3 ? 1.0 : 0.0;
   out[144] = wetness;
 
-  // [145..159] Geometry & pot odds
+  // [145..159] Geometry & pot odds (normalized to effective starting stack so deep asymmetric cash stacks stay in-distribution)
   const bb = state.bigBlind;
+  const startEff = Math.min(state.startingStacks[0], state.startingStacks[1]);
   const potBB = state.pot / bb;
-  const hStk = hero.stack / bb;
-  const oStk = opp.stack / bb;
+  const hEffChips = Math.min(hero.stack, Math.max(0, startEff - hero.handBet));
+  const oEffChips = Math.min(opp.stack, Math.max(0, startEff - opp.handBet));
+  const hStk = hEffChips / bb;
+  const oStk = oEffChips / bb;
   const effStk = Math.min(hStk, oStk);
   const toCall = Math.max(0, state.currentBet - hero.streetBet);
-  const toCallBB = toCall / bb;
+  const toCallBB = Math.min(hStk, toCall / bb);
   const spr = effStk / Math.max(0.5, potBB);
-  const startEff = Math.min(state.startingStacks[0], state.startingStacks[1]);
   const raisesThisStreet = state.actions.filter(
     (a) =>
       a.street === state.street &&
@@ -324,8 +326,8 @@ export function encodeFeatures(
   out[152] = Math.min(1.0, spr / 12.0);
   out[153] = Math.min(2.0, hero.streetBet / Math.max(1.0, state.pot));
   out[154] = Math.min(2.0, opp.streetBet / Math.max(1.0, state.pot));
-  out[155] = Math.min(1.0, hero.handBet / Math.max(1.0, state.startingStacks[heroSeat]));
-  out[156] = Math.min(1.0, opp.handBet / Math.max(1.0, state.startingStacks[otherSeat(heroSeat)]));
+  out[155] = Math.min(1.0, hero.handBet / Math.max(1.0, startEff));
+  out[156] = Math.min(1.0, opp.handBet / Math.max(1.0, startEff));
   out[157] = toCall > 1e-5 ? 1.0 : 0.0;
   out[158] = actions[6].legal ? 1.0 : 0.0;
   out[159] = Math.min(1.0, raisesThisStreet / 4.0);

@@ -98,6 +98,7 @@ def train_epoch(
     batch_size: int,
     device: torch.device,
     iter_idx: int,
+    policy_weight: float = 0.0,
 ) -> tuple[float, float, float]:
     model.train()
     n = data.shape[0]
@@ -163,10 +164,16 @@ def train_epoch(
             rm_pi = torch.where(adv_sum > 1e-4, adv / adv_sum.clamp(min=1e-4), boltz_pi)
 
             # Smooth online-mirror-descent style policy update (prevents cycling in zero-sum games!)
-            # Blend new CFR best-response (65%) with historical average policy (35%) -> converges to Nash!
+            # Damp clearly dominated -EV actions (gap > 2.5*temp) in old target_pi so punts decay rapidly
+            # while keeping full mirror-descent smoothing on competitive mixed actions.
             br_pi = 0.55 * rm_pi + 0.45 * boltz_pi
-            step_eta = max(0.35, 0.75 / math.sqrt(max(1, iter_idx)))
-            improved_pi = step_eta * br_pi + (1.0 - step_eta) * target_pi
+            dom_mask = torch.exp(((q_masked - max_q + 2.5 * temp) / (temp * 1.5)).clamp(min=-20.0, max=0.0)) * legal
+            filt_target = target_pi * dom_mask
+            ft_sum = filt_target.sum(dim=-1, keepdim=True)
+            filt_target = torch.where(ft_sum > 1e-4, filt_target / ft_sum.clamp(min=1e-4), br_pi)
+
+            step_eta = max(0.20, 0.42 / math.sqrt(max(1, iter_idx)))
+            improved_pi = step_eta * br_pi + (1.0 - step_eta) * filt_target
             improved_pi = improved_pi * legal
             improved_pi = improved_pi / improved_pi.sum(dim=-1, keepdim=True).clamp(min=1e-6)
 
@@ -175,7 +182,9 @@ def train_epoch(
         pol_loss_per = -(improved_pi * log_probs.clamp(min=-20.0)).sum(dim=-1)
         pol_loss = (pol_loss_per * weights).mean()
 
-        loss = pol_loss + 2.5 * q_loss + 1.0 * v_loss
+        # Policy improvement targets from self-predicted Q are too noisy at deep stacks and
+        # corrupt the shared trunk; keep this weight configurable (default 0 = Q/value-only).
+        loss = policy_weight * pol_loss + 2.5 * q_loss + 1.0 * v_loss
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -202,13 +211,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="AlphaHoldem Deep-CFR Trainer (M4 Pro MPS)")
     parser.add_argument("--depth", type=int, choices=[25, 50, 100, 200], default=100)
     parser.add_argument("--iters", type=int, default=16)
-    parser.add_argument("--traversals", type=int, default=7000)
-    parser.add_argument("--branch", type=int, default=2)
+    parser.add_argument("--traversals", type=int, default=20000)
+    parser.add_argument("--branch", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--window", type=int, default=7)
+    parser.add_argument("--window", type=int, default=5)
     parser.add_argument("--max-samples", type=int, default=320000)
     parser.add_argument("--lr", type=float, default=1.2e-3)
+    parser.add_argument("--policy-weight", type=float, default=0.0)
     parser.add_argument("--hidden-dim", type=int, default=DEFAULT_HIDDEN_DIM)
     parser.add_argument("--num-blocks", type=int, default=DEFAULT_NUM_BLOCKS)
     parser.add_argument("--gate-every", type=int, default=4)
@@ -250,7 +260,14 @@ def main() -> None:
         model.load_state_dict(ws["model"])
         export_quantized_bin(model, best_bin)
         export_quantized_bin(model, cur_bin)
-        print(f"[warm-start] Initialized weights from {args.warm_start}", flush=True)
+        best_score_mbb, _ = run_arena(
+            bin_exe, best_bin, "heuristic", args.depth, args.arena_pairs, 4000 + args.depth
+        )
+        print(
+            f"[warm-start] Initialized weights from {args.warm_start} "
+            f"(baseline vs heuristic: {best_score_mbb:+.1f} mBB)",
+            flush=True,
+        )
     elif args.resume and not args.fresh and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         if (
@@ -311,7 +328,9 @@ def main() -> None:
 
         pol_l = q_l = v_l = 0.0
         for _ in range(args.epochs):
-            pol_l, q_l, v_l = train_epoch(model, optimizer, data, args.batch_size, device, it)
+            pol_l, q_l, v_l = train_epoch(
+                model, optimizer, data, args.batch_size, device, it, policy_weight=args.policy_weight
+            )
 
         export_quantized_bin(model, cur_bin)
 
@@ -341,8 +360,10 @@ def main() -> None:
                     bin_exe, cur_bin, str(best_bin), args.depth, args.arena_pairs, 9000 + it * 37
                 )
                 vs_best_str = f" | vs Best: {b_mbb:+.1f} ± {b_se:.1f} mBB"
-                # Promote if candidate beats best OR beats heuristic significantly more while staying within noise vs best
-                if b_mbb >= -20.0 or heur_mbb > best_score_mbb + 120.0:
+                # Promote only if head-to-head beats best OR heuristic score improves clearly,
+                # and never accept a candidate that regressed against the heuristic baseline.
+                heur_regressed = heur_mbb < best_score_mbb - 50.0
+                if not heur_regressed and (b_mbb > 0.0 or heur_mbb > best_score_mbb + 120.0):
                     promoted = True
             else:
                 promoted = True

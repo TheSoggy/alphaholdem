@@ -133,6 +133,39 @@ export function huHandStrength(hc: string): number {
   return Math.max(8, Math.min(97, score));
 }
 
+/**
+ * Calibrated preflop strategy when facing a large shove / oversized all-in bet.
+ * Scales smoothly from short-stack shoves (~10bb) up to deep 100bb+ jams so the bot
+ * never conflates a 100bb 3-bet shove with a standard 9bb 3-bet.
+ */
+export function getPreflopFacingJamStrategy(
+  hc: string,
+  toCallBB: number,
+  potBB: number,
+): StrategyFreqs {
+  const str = huHandStrength(hc);
+  const potOdds = toCallBB > 0 ? toCallBB / Math.max(1, potBB + toCallBB) : 0;
+  const depthTight = Math.min(1, Math.max(0, (toCallBB - 8) / 72));
+  const threshold = 50 + depthTight * 35 + (potOdds - 0.48) * 70;
+  const diff = str - threshold;
+
+  if (diff >= 5.5) {
+    return normalize(0, 1, 0, 'Premium holding — clear call vs preflop all-in.');
+  }
+  if (diff <= -6.5) {
+    return normalize(0, 0, 1, 'Too weak vs deep preflop shove — pure fold.');
+  }
+  const callProb = 1 / (1 + Math.exp(-diff * 0.55));
+  return normalize(
+    0,
+    callProb,
+    1 - callProb,
+    callProb >= 0.5
+      ? 'Borderline bluff-catcher/equity call vs preflop shove.'
+      : 'Marginal hand — mostly fold vs preflop shove.',
+  );
+}
+
 function normalize(raise: number, call: number, fold: number, note: string): StrategyFreqs {
   const r = Math.max(0, raise);
   const c = Math.max(0, call);

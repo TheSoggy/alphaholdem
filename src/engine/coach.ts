@@ -10,7 +10,7 @@ import type { OpponentProfile } from './exploiter';
 import { computeAbstractActions, encodeFeatures, NUM_ACTIONS } from './features';
 import { formatPotChips, getLegalActions, otherSeat, roundChips } from './game';
 import { evalModel, getLoadedModel } from './nn';
-import { closestStackDepth, getPreflopStrategy } from './ranges';
+import { closestStackDepth, getPreflopFacingJamStrategy, getPreflopStrategy } from './ranges';
 import type { PreflopSpotId } from './ranges';
 import type { ActionType, HandState, PlayerAction, SeatIndex } from './types';
 
@@ -118,8 +118,11 @@ export function analyzeSpot(
   const toCallBB = legal.callAmount / bb;
   const potOdds = toCallBB > 0 ? toCallBB / (potBB + toCallBB) : 0;
   const mdf = toCallBB > 0 ? potBB / (potBB + toCallBB) : 1;
-  const effStackBB = Math.min(hero.stack, opp.stack) / bb;
-  const startEffBB = Math.min(state.startingStacks[0], state.startingStacks[1]) / bb;
+  const startEff = Math.min(state.startingStacks[0], state.startingStacks[1]);
+  const startEffBB = startEff / bb;
+  const heroEffChips = Math.min(hero.stack, Math.max(0, startEff - hero.handBet));
+  const oppEffChips = Math.min(opp.stack, Math.max(0, startEff - opp.handBet));
+  const effStackBB = Math.min(heroEffChips, oppEffChips) / bb;
   const spr = effStackBB / Math.max(0.5, potBB);
 
   const hc = handClassOf(hero.holeCards[0], hero.holeCards[1]);
@@ -178,7 +181,7 @@ export function analyzeSpot(
       if (legalMask[a]) gtoQ[a] = roundChips(gtoQ[a] - foldBase);
     }
 
-    // Ground River Call EV mathematically against exact range equity (prevents synthetic SpotLab OOD drift!)
+    // Ground River Call EV mathematically against exact range equity (prevents OOD drift on river calls)
     if (state.street === 'river' && legal.canCall && legalMask[1]) {
       const exactCallEv = roundChips(eq * (potBB + toCallBB) - toCallBB);
       gtoQ[1] = exactCallEv;
@@ -194,12 +197,14 @@ export function analyzeSpot(
           );
           gtoQ[a] = roundChips(0.35 * gtoQ[a] + 0.65 * boundedRaiseEv);
         }
-        // Recompute coherent softmax probabilities over calibrated river Q-values
-        const rTemp = Math.max(1.2, potBB * 0.16);
-        const maxQ = Math.max(...gtoQ.filter((_, i) => legalMask[i]));
+      }
+      // Keep river probabilities coherent with exact river call EV
+      const rTemp = Math.max(1.0, Math.min(8.0, potBB * 0.14));
+      const maxQ = Math.max(...gtoQ.filter((_, i) => legalMask[i]));
+      if (state.actions.length <= 1 || maxQ - gtoQ[1] > rTemp * 1.5) {
         let pSum = 0;
         for (let a = 0; a < NUM_ACTIONS; a++) {
-          gtoProbs[a] = legalMask[a] ? Math.exp(Math.max(-8, (gtoQ[a] - maxQ) / rTemp)) : 0;
+          gtoProbs[a] = legalMask[a] ? Math.exp(Math.max(-10, (gtoQ[a] - maxQ) / rTemp)) : 0;
           pSum += gtoProbs[a];
         }
         if (pSum > 1e-6) gtoProbs = gtoProbs.map((p) => p / pSum);
@@ -208,8 +213,14 @@ export function analyzeSpot(
 
     if (state.street === 'preflop') {
       const depth = closestStackDepth(startEffBB);
+      const facingAllIn = legal.canCall && !legal.canRaise;
+      const isLargeJam =
+        legal.canCall &&
+        ((facingAllIn && toCallBB >= 10) || toCallBB >= Math.max(18, startEffBB * 0.45));
       const spot = detectPreflopSpotForCoach(state, heroSeat);
-      const strat = getPreflopStrategy(spot, depth, hc);
+      const strat = isLargeJam
+        ? getPreflopFacingJamStrategy(hc, toCallBB, potBB)
+        : getPreflopStrategy(spot, depth, hc);
       const prior = new Array<number>(NUM_ACTIONS).fill(0);
       if (legalMask[0]) prior[0] = strat.fold;
       if (legalMask[1]) prior[1] = strat.call;
@@ -229,7 +240,14 @@ export function analyzeSpot(
       }
       const pSum = prior.reduce((a, b) => a + b, 0);
       if (pSum > 1e-6) {
-        gtoProbs = gtoProbs.map((p, a) => (legalMask[a] ? 0.55 * p + 0.45 * (prior[a] / pSum) : 0));
+        const priorW = isLargeJam && toCallBB >= 25 ? 0.82 : 0.45;
+        gtoProbs = gtoProbs.map((p, a) =>
+          legalMask[a] ? (1 - priorW) * p + priorW * (prior[a] / pSum) : 0,
+        );
+        if (isLargeJam && legalMask[0] && legalMask[1] && strat.call <= 0.01) {
+          gtoProbs[1] = 0;
+          gtoProbs[0] = 1;
+        }
       }
     }
 
